@@ -191,9 +191,10 @@ export function buildHeavyRegisterInputs(args: BuildHeavyInputsArgs): Record<str
 
 /**
  * Compute the CertificatesSMT leaf key for a passport's slave certificate.
- * For RSA slaves this is `Poseidon(packed last 120 bytes of modulus)`;
- * see utils/e-document/helpers/crypto.ts::hashPacked for the exact
- * unpacking algorithm.
+ * For RSA slaves this is `sha256(modulus) >> 8` (high 248 bits over the
+ * canonical-length modulus) — see
+ * utils/e-document/helpers/crypto.ts::rsaCertificateLeafKey. Rarimo
+ * switched Mainnet from the old Poseidon(low 960 bits) leaf on 2026-09-05.
  *
  * Returns a 0x-prefixed bytes32 hex string ready to pass to
  * `CertificatesSMT.getProof(...)`.

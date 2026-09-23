@@ -346,8 +346,8 @@ const HEAVY_CIRCUIT_NAME = 'registerIdentity_1_256_3_5_576_248_NA';
  * Mainnet's CertificatesSMT state.
  *
  * Sequence:
- *   1. Compute the SMT leaf key from the slave cert (Poseidon of the
- *      packed RSA modulus — see hashPacked in e-document/helpers/crypto.ts).
+ *   1. Compute the SMT leaf key from the slave cert (sha256(modulus) >> 8
+ *      — see rsaCertificateLeafKey in e-document/helpers/crypto.ts).
  *   2. RPC call to CertificatesSMT.getProof(leaf) on Mainnet L2 — fetches
  *      the current root + 80-deep Merkle siblings. If `existence === false`
  *      the slave cert was never registered (CSCA chain not yet on-chain),
