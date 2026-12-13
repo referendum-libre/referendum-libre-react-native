@@ -63,6 +63,13 @@ export const MAINNET_BIO_PASSPORT_VOTING_ADDRESS = mainnet.bioPassportVotingAddr
 export const MAINNET_ID_CARD_VOTING_ADDRESS = mainnet.idCardVotingAddress; // "TD1NoirVoting"
 export const MAINNET_CHAIN_ID = mainnet.chainId;
 
+/** The registration relayer's own sender on Gnosis, read off its
+ * `registerViaNoir` transactions to Registration2 (2026-12-09). Only ever the
+ * `from` of an eth_call dry run (utils/relayer-simulation.ts), so a would-be
+ * revert is observed from the address the real transaction would come from.
+ * Public infrastructure, not a user. */
+export const MAINNET_REGISTRATION_RELAYER_EOA = mainnet.registrationRelayerEoa;
+
 // ---------------------------------------------------------------------------
 // Per-network getters. These are the only things callers should reach for —
 // the *_CONFIG constants above are implementation detail.

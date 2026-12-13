@@ -25,6 +25,7 @@
   "certPoseidonSmtAddress": "0x1CF1D4f237e2b92E8EC1eC705b556e6841125dC4",
   "bioPassportVotingAddress": "0x078EE3866175D8c14E4b9D21B3cD20909B5b6D14",
   "idCardVotingAddress": "0x5f7Df1Cd31646438F08a6B36C41D3555728693Aa",
+  "registrationRelayerEoa": "0xB03f13412c28b788cFC2CFD895AA2Df486fa84A7",
   "explorerTxBaseUrl": "https://gnosisscan.io/tx/",
   "defaultProposalId": "1"
 }

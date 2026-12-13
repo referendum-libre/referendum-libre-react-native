@@ -98,6 +98,22 @@ async function writeDb(db: DbShape): Promise<void> {
   await SecureStore.setItemAsync(DB_STORAGE_KEY, JSON.stringify(db));
 }
 
+/** What kind of document a chip is, as the registration and vote paths
+ * name it. */
+export type DocType = 'passport' | 'idCard';
+
+/**
+ * The document type from the chip's own DG1: 93 bytes is a TD3 passport,
+ * 95 bytes a TD1 national ID card. Anything else is not a document the app
+ * can register. The chip's byte count is the authority here — not the flow
+ * the user picked.
+ */
+export function docTypeFromDg1(dg1: Uint8Array): DocType | undefined {
+  if (dg1.length === 93) return 'passport';
+  if (dg1.length === 95) return 'idCard';
+  return undefined;
+}
+
 /**
  * Stable per-chip fingerprint. SHA-256 over the concatenation of DG1 and SOD
  * bytes. Both come from the NFC scan and are deterministic for a given

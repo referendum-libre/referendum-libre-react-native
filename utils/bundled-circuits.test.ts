@@ -16,4 +16,18 @@ describe('bundled Noir register circuit', () => {
     expect(sha256).toBe('de7e7eb94692f57901f73c5fdee6b3af7d25ec3aaffc57317f66eab03afff704'); // nosec: public release-asset digest
     expect(JSON.parse(raw.toString()).hash).toBe(9768353999766654159);
   });
+
+  it('ships the ID-card (TD1) register circuit supplied by Rarimo on 2026-09-10', () => {
+    // Not part of any passport-zk-circuits-noir release: the file was handed
+    // over directly and is carried here byte for byte. The pin catches an
+    // accidental swap; the zkType it proves for is checked in
+    // utils/heavy-circuits.test.ts.
+    const file = path.join(CIRCUITS_DIR, 'registerIdentity_1_256_1_6_960_248_NA.json');
+    const raw = readFileSync(file);
+    const sha256 = createHash('sha256').update(raw).digest('hex');
+    expect(sha256).toBe('8c59f2a6412b7ec24d8df9a5d547d7a59ee3086788084e545a02aca6b1a19860'); // nosec: public circuit-file digest
+    const abi = JSON.parse(raw.toString()).abi.parameters as { name: string; type: { length?: number } }[];
+    const len = (n: string) => abi.find((x) => x.name === n)?.type.length;
+    expect([len('dg1'), len('ec'), len('sa')]).toEqual([95, 313, 152]);
+  });
 });
