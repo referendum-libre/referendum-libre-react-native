@@ -218,7 +218,7 @@ export default function ParametresScreen() {
                     opacity: 0.6,
                     marginTop: 2,
                   }}>
-                    {network === 'mainnet' ? 'Mainnet — chain 7368' : 'Testnet — chain 7369'}
+                    {network === 'mainnet' ? t('settings.networkMainnet') : t('settings.networkTestnet')}
                   </Text>
                 </View>
                 <Switch

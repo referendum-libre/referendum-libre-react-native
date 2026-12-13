@@ -622,28 +622,101 @@ index c63669b..76e3085 100644
          const mrz = this.getMRZData();
          if (proposalInfo.criteria.citizenshipWhitelist.length &&
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/RnNoirModule.js b/node_modules/@rarimo/rarime-rn-sdk/build/RnNoirModule.js
-index 741f34f..450e7d1 100644
+index 741f34f..ac0506a 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/RnNoirModule.js
 +++ b/node_modules/@rarimo/rarime-rn-sdk/build/RnNoirModule.js
-@@ -1,4 +1,4 @@
+@@ -1,4 +1,5 @@
 -import * as FileSystem from 'expo-file-system';
 +import * as FileSystem from 'expo-file-system/legacy';
++import { atomicCircuitDownload } from './helpers/circuitFiles';
  import { default as NoirModule } from './src/NoirModule';
  export class NoirCircuitParams {
      name;
-@@ -115,11 +115,31 @@ export class NoirCircuitParams {
+@@ -33,21 +34,31 @@ export class NoirCircuitParams {
+         }
+         // Preparing path
+         const fileUri = `${dir}/ultraPlonkTrustedSetup.dat`;
+-        const url = 'https://storage.googleapis.com/rarimo-store/trusted-setups/ultraPlonkTrustedSetup.dat';
+-        // Continue downloading
+-        const downloadResumable = FileSystem.createDownloadResumable(url, fileUri, {}, (progress) => {
+-            // DEBUG DOWNLOADING
+-            // console.log(
+-            //   `Progress: ${((progress.totalBytesWritten / progress.totalBytesExpectedToWrite) * 100).toFixed(1)}%`,
+-            // )
+-            opts?.onDownloadingProgress?.(progress);
+-        });
+-        if (!(await NoirCircuitParams.getTrustedSetupUri())) {
+-            await downloadResumable.downloadAsync();
++        // Rarimo's copy first, the original Aztec Ignition transcript as a
++        // backup: the same file on two hosts, so one of them being down does
++        // not stop the proof.
++        const urls = [
++            'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/trusted-setups/ultraPlonkTrustedSetup.dat',
++            'https://aztec-ignition.s3.amazonaws.com/MAIN%20IGNITION/monomial/transcript00.dat',
++        ];
++        // Downloaded to a temporary name, size-checked, then renamed; a cached
++        // file is trusted only against its size marker (dossier 2.0.2, 15).
++        let uri;
++        let failure;
++        for (const url of urls) {
++            try {
++                uri = await atomicCircuitDownload(url, fileUri, false, opts?.onDownloadingProgress);
++                break;
++            }
++            catch (e) {
++                failure = e;
++                // A full disk is full for every host: no second 300 MB attempt.
++                if (/no space left on device|enospc|disk is full/i.test(String(e?.message ?? e)))
++                    break;
++            }
+         }
+-        const uri = await NoirCircuitParams.getTrustedSetupUri();
+         if (!uri) {
+-            throw new Error('Failed to download trusted setup');
++            throw failure;
+         }
+         return uri;
+     }
+@@ -74,16 +85,9 @@ export class NoirCircuitParams {
+     }
+     async downloadByteCode(opts) {
+         const fileName = `${FileSystem.documentDirectory}/noir/${this.name}-bytecode.json`;
+-        const downloadResumable = FileSystem.createDownloadResumable(this.byteCodeUri, fileName, {}, (downloadProgress) => {
+-            opts?.onDownloadingProgress?.(downloadProgress);
+-        });
+-        if (!(await NoirCircuitParams.getByteCodeUri(fileName))) {
+-            await downloadResumable.downloadAsync();
+-        }
+-        const uri = await NoirCircuitParams.getByteCodeUri(fileName);
+-        if (!uri) {
+-            throw new Error(`Failed to download bytecode for noir circuit ${this.name}`);
+-        }
++        // A truncated cached bytecode is never trusted: validated (or its .ok
++        // marker checked), else downloaded again atomically (dossier 2.0.2, 15).
++        const uri = await atomicCircuitDownload(this.byteCodeUri, fileName, true, opts?.onDownloadingProgress);
+         const byteCode = await FileSystem.readAsStringAsync(uri);
+         if (!byteCode) {
+             throw new Error(`Failed to read bytecode for noir circuit ${this.name}`);
+@@ -114,12 +118,42 @@ export class NoirCircuitParams {
+     }
  }
  const supportedNoirCircuits = [
-     new NoirCircuitParams('query_identity', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/query_identity_td1.json', 24),
+-    new NoirCircuitParams('query_identity', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/query_identity_td1.json', 24),
+-    new NoirCircuitParams('register_light_160', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_160.json', 3),
+-    new NoirCircuitParams('register_light_224', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_224.json', 3),
+-    new NoirCircuitParams('register_light_256', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_256.json', 3),
+-    new NoirCircuitParams('register_light_384', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_384.json', 3),
+-    new NoirCircuitParams('register_light_512', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_512.json', 3),
++    new NoirCircuitParams('query_identity', 'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/query_identity_td1.json', 24),
 +    // TD3 (passport) query circuit is self-compiled from rarimo/passport-zk-circuits-noir
 +    // and bundled in the app at assets/circuits/query_identity_td3.json. URL is unused
 +    // because the bytecode is provided via Rarime.registerBundledCircuit() at app startup.
 +    new NoirCircuitParams('query_identity_td3', 'bundled://query_identity_td3', 23),
-     new NoirCircuitParams('register_light_160', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_160.json', 3),
-     new NoirCircuitParams('register_light_224', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_224.json', 3),
-     new NoirCircuitParams('register_light_256', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_256.json', 3),
-     new NoirCircuitParams('register_light_384', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_384.json', 3),
-     new NoirCircuitParams('register_light_512', 'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_512.json', 3),
++    new NoirCircuitParams('register_light_160', 'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_160.json', 3),
++    new NoirCircuitParams('register_light_224', 'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_224.json', 3),
++    new NoirCircuitParams('register_light_256', 'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_256.json', 3),
++    new NoirCircuitParams('register_light_384', 'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_384.json', 3),
++    new NoirCircuitParams('register_light_512', 'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_512.json', 3),
 +    // TD3 (passport) lite register circuits — self-compiled from
 +    // rarimo/passport-zk-circuits-noir/register_identity_light_td1, with
 +    // dg1: [u8; 95] swapped for [u8; 93] and the same hash-byte generic.
@@ -660,6 +733,16 @@ index 741f34f..450e7d1 100644
 +    // offline (citizen voting app, low-bandwidth-friendly). 5 pub_signals:
 +    // [passportKey, passportHash, dgCommit, identityKey, certificatesRoot].
 +    new NoirCircuitParams('registerIdentity_1_256_3_5_576_248_NA', 'bundled://registerIdentity_1_256_3_5_576_248_NA', 5),
++    // TD1 heavy register circuit for French national ID cards / CNIe
++    // (RSA-2048 SHA-256, no AA). Same suite as the TD3 entry above but with
++    // dg1 [u8; 95], ec [u8; 313], sa [u8; 152] — fixed-size Noir arrays, so
++    // TD1 cannot be proved with the TD3 bytecode. NOT published on Rarimo's
++    // GCS bucket (they never shipped a heavy TD1 register circuit); supplied
++    // directly by the circuit author and bundled at assets/circuits/, hence
++    // the deliberately unfetchable bundled:// URI. Same 5 pub_signals — the
++    // artifact's return_type is a public 5-Field tuple, identical to TD3, and
++    // this count is what slices the prover output into signals vs. proof.
++    new NoirCircuitParams('registerIdentity_1_256_1_6_960_248_NA', 'bundled://registerIdentity_1_256_1_6_960_248_NA', 5),
  ];
  export default NoirModule;
  //# sourceMappingURL=RnNoirModule.js.map
@@ -1476,6 +1559,274 @@ index 0000000..d5edc02
 +        return 1;
 +    return null;
 +}
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitFiles.d.ts b/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitFiles.d.ts
+new file mode 100644
+index 0000000..2364b10
+--- /dev/null
++++ b/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitFiles.d.ts
+@@ -0,0 +1,5 @@
++import * as FileSystem from "expo-file-system/legacy";
++/** True when the file at `uri` can be handed to the prover as is. */
++export declare function validCircuitFile(uri: string, bytecode: boolean): Promise<boolean>;
++/** The file at `uri`, downloaded atomically from `url` if missing or invalid. */
++export declare function atomicCircuitDownload(url: string, uri: string, bytecode: boolean, progress?: (event: FileSystem.DownloadProgressData) => void): Promise<string>;
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitFiles.js b/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitFiles.js
+new file mode 100644
+index 0000000..ef6e516
+--- /dev/null
++++ b/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitFiles.js
+@@ -0,0 +1,125 @@
++// Atomic, validated circuit cache (dossier 2.0.2, item 15 / R9; plan D12,
++// merged with the app's markers).
++//
++// The SDK used to download straight to the final name and trust any file
++// present there, so a download interrupted at 670 KB left a bytecode file that
++// every later launch reported as cached and the proof failed on for ever
++// (2026-09-19T17-02-53-549Z). Now:
++//   - a download goes to `<name>.partial`, is checked, and only then renamed;
++//   - a cached bytecode is trusted when its `.ok` marker holds its size (the
++//     marker the app's utils/circuit-preload.ts writes too), else validated
++//     once and the marker written; a bytecode that fails is deleted and
++//     fetched again;
++//   - the trusted setup (150 to 300 MB) is never read in JavaScript: its size
++//     is compared with the `.size` marker. A setup from before the markers,
++//     without one, is kept if it is at least 50 MB (the app's rule), so no
++//     one downloads 300 MB again because of this update.
++import * as FileSystem from "expo-file-system/legacy";
++import { validateCircuitJson } from "./circuitValidation";
++const MIN_TRUSTED_SETUP_BYTES = 50 * 1024 * 1024;
++const downloads = new Map();
++const okMarker = (uri) => uri + ".ok";
++const sizeMarker = (uri) => uri + ".size";
++async function readSmall(uri) {
++    try {
++        const info = await FileSystem.getInfoAsync(uri);
++        if (!info.exists)
++            return null;
++        return await FileSystem.readAsStringAsync(uri);
++    }
++    catch {
++        return null;
++    }
++}
++async function removeQuietly(uri) {
++    try {
++        await FileSystem.deleteAsync(uri, { idempotent: true });
++    }
++    catch { }
++}
++/** True when the file at `uri` can be handed to the prover as is. */
++export async function validCircuitFile(uri, bytecode) {
++    const info = await FileSystem.getInfoAsync(uri);
++    if (!info.exists)
++        return false;
++    const size = info.size ?? 0;
++    try {
++        if (!bytecode) {
++            const recorded = parseInt((await readSmall(sizeMarker(uri))) ?? "", 10);
++            return Number.isFinite(recorded) && recorded > 0
++                ? size === recorded
++                : size >= MIN_TRUSTED_SETUP_BYTES;
++        }
++        if ((await readSmall(okMarker(uri))) === String(size))
++            return true;
++        await validateCircuitJson(await FileSystem.readAsStringAsync(uri));
++        await FileSystem.writeAsStringAsync(okMarker(uri), String(size));
++        return true;
++    }
++    catch {
++        return false;
++    }
++}
++/**
++ * The file at `uri`, downloaded from `url` if the cached one is missing or
++ * invalid. Concurrent calls for the same file share one download. Throws
++ * [CIRCUIT_UNAVAILABLE] when the download is incomplete or invalid; nothing
++ * is published under `uri` then.
++ */
++export async function atomicCircuitDownload(url, uri, bytecode, progress) {
++    const running = downloads.get(uri);
++    if (running)
++        return running;
++    const work = (async () => {
++        if (await validCircuitFile(uri, bytecode))
++            return uri;
++        await removeQuietly(uri);
++        await removeQuietly(bytecode ? okMarker(uri) : sizeMarker(uri));
++        const temporary = uri + ".partial";
++        await removeQuietly(temporary);
++        let expected = 0;
++        try {
++            const result = await FileSystem.createDownloadResumable(url, temporary, {}, (p) => {
++                if (p.totalBytesExpectedToWrite > 0)
++                    expected = p.totalBytesExpectedToWrite;
++                progress?.(p);
++            }).downloadAsync();
++            if (!result || result.status !== 200)
++                throw new Error("[CIRCUIT_UNAVAILABLE] download failed");
++            const headers = result.headers || {};
++            expected = Number(headers["Content-Length"] || headers["content-length"]) || expected;
++            const info = await FileSystem.getInfoAsync(temporary);
++            const size = info.exists ? info.size ?? 0 : 0;
++            if (!info.exists || (expected > 0 && size !== expected)) {
++                throw new Error("[CIRCUIT_UNAVAILABLE] download truncated");
++            }
++            if (bytecode) {
++                try {
++                    await validateCircuitJson(await FileSystem.readAsStringAsync(temporary));
++                }
++                catch {
++                    throw new Error("[CIRCUIT_UNAVAILABLE] bytecode invalid");
++                }
++            }
++            else if (size < MIN_TRUSTED_SETUP_BYTES) {
++                throw new Error("[CIRCUIT_UNAVAILABLE] trusted setup too small");
++            }
++            // Marker first: a crash between the two leaves a marker without a
++            // file, which reads as "not cached".
++            await FileSystem.writeAsStringAsync(bytecode ? okMarker(uri) : sizeMarker(uri), String(size));
++            await FileSystem.moveAsync({ from: temporary, to: uri });
++            return uri;
++        }
++        finally {
++            await removeQuietly(temporary);
++        }
++    })();
++    downloads.set(uri, work);
++    try {
++        return await work;
++    }
++    finally {
++        if (downloads.get(uri) === work)
++            downloads.delete(uri);
++    }
++}
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitValidation.d.ts b/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitValidation.d.ts
+new file mode 100644
+index 0000000..1da8036
+--- /dev/null
++++ b/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitValidation.d.ts
+@@ -0,0 +1,3 @@
++/** The app sets this once: validation pauses while it returns false. */
++export declare const setCircuitValidationGate: (fn: () => boolean) => void;
++export declare function validateCircuitJson(text: string): Promise<void>;
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitValidation.js b/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitValidation.js
+new file mode 100644
+index 0000000..c405d02
+--- /dev/null
++++ b/node_modules/@rarimo/rarime-rn-sdk/build/helpers/circuitValidation.js
+@@ -0,0 +1,111 @@
++// Circuit JSON validation for the atomic circuit cache (dossier 2.0.2, item
++// 15 / R9; plan D12).
++//
++// Validates the whole JSON incrementally and requires a non-empty top-level
++// "bytecode" string, without building the parsed object beside its source.
++// Yields a macrotask every 16 ms, and pauses entirely while the gate says no
++// (the app closes it while an NFC read owns the phone). Nothing from the file
++// is ever logged.
++let gate = () => true;
++/** The app sets this once: validation pauses while it returns false. */
++export const setCircuitValidationGate = (fn) => {
++    gate = fn;
++};
++const fail = () => {
++    throw new Error("CIRCUIT_UNAVAILABLE");
++};
++export async function validateCircuitJson(text) {
++    let i = 0;
++    let lastYield = Date.now();
++    let bytecode = false;
++    const whitespace = () => {
++        while (i < text.length && /[ \t\r\n]/.test(text[i]))
++            i++;
++    };
++    async function yieldIfNeeded() {
++        if (!gate() || Date.now() - lastYield >= 16) {
++            do {
++                await new Promise((r) => setTimeout(r, gate() ? 0 : 50));
++            } while (!gate());
++            lastYield = Date.now();
++        }
++    }
++    async function string(capture = false) {
++        if (text[i++] !== '"')
++            fail();
++        const start = i - 1;
++        while (i < text.length) {
++            const c = text[i++];
++            if (c === '"')
++                return capture ? JSON.parse(text.slice(start, i)) : i - start > 2;
++            if (c.charCodeAt(0) < 32)
++                fail();
++            if (c === "\\") {
++                const escape = text[i++];
++                if (escape === "u") {
++                    if (!/^[\da-f]{4}$/i.test(text.slice(i, i + 4)))
++                        fail();
++                    i += 4;
++                }
++                else if (!escape || !'"\\/bfnrt'.includes(escape))
++                    fail();
++            }
++            if (i % 4096 < 6)
++                await yieldIfNeeded();
++        }
++        return fail();
++    }
++    async function value(depth = 0, isBytecode = false) {
++        if (depth > 200)
++            fail();
++        await yieldIfNeeded();
++        whitespace();
++        const c = text[i];
++        if (c === '"') {
++            const nonEmpty = await string();
++            if (isBytecode)
++                bytecode = nonEmpty === true;
++            return;
++        }
++        if (isBytecode)
++            fail();
++        if (c === "{" || c === "[") {
++            const object = c === "{";
++            const end = object ? "}" : "]";
++            i++;
++            whitespace();
++            if (text[i] === end) {
++                i++;
++                return;
++            }
++            for (;;) {
++                let key;
++                if (object) {
++                    whitespace();
++                    key = await string(depth === 0);
++                    whitespace();
++                    if (text[i++] !== ":")
++                        fail();
++                }
++                await value(depth + 1, depth === 0 && key === "bytecode");
++                whitespace();
++                if (text[i] === end) {
++                    i++;
++                    return;
++                }
++                if (text[i++] !== ",")
++                    fail();
++            }
++        }
++        const match = text
++            .slice(i, i + 128)
++            .match(/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/);
++        if (!match)
++            fail();
++        i += match[0].length;
++    }
++    await value();
++    whitespace();
++    if (i !== text.length || !bytecode)
++        fail();
++}
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/index.d.ts b/node_modules/@rarimo/rarime-rn-sdk/build/index.d.ts
 index c807e64..ee729fc 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/index.d.ts
@@ -1720,15 +2071,139 @@ index 22e2e25..7d10b21 100644
      const mrz = this.getMRZData();
  
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/RnNoirModule.ts b/node_modules/@rarimo/rarime-rn-sdk/src/RnNoirModule.ts
-index a1aae99..6b6b2c9 100644
+index a1aae99..28b876a 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/src/RnNoirModule.ts
 +++ b/node_modules/@rarimo/rarime-rn-sdk/src/RnNoirModule.ts
-@@ -1,4 +1,4 @@
+@@ -1,4 +1,5 @@
 -import * as FileSystem from 'expo-file-system';
 +import * as FileSystem from 'expo-file-system/legacy';
++import {atomicCircuitDownload} from './helpers/circuitFiles';
  import {default as NoirModule} from './src/NoirModule';
  
  export type NoirZKProof = {
+@@ -51,31 +52,30 @@ export class NoirCircuitParams {
+ 
+         // Preparing path
+         const fileUri = `${dir}/ultraPlonkTrustedSetup.dat`;
+-        const url =
+-            'https://storage.googleapis.com/rarimo-store/trusted-setups/ultraPlonkTrustedSetup.dat';
+-
+-        // Continue downloading
+-        const downloadResumable = FileSystem.createDownloadResumable(
+-            url,
+-            fileUri,
+-            {},
+-            (progress) => {
+-                // DEBUG DOWNLOADING
+-                // console.log(
+-                //   `Progress: ${((progress.totalBytesWritten / progress.totalBytesExpectedToWrite) * 100).toFixed(1)}%`,
+-                // )
+-                opts?.onDownloadingProgress?.(progress);
+-            },
+-        );
+-
+-        if (!(await NoirCircuitParams.getTrustedSetupUri())) {
+-            await downloadResumable.downloadAsync();
++        // Rarimo's copy first, the original Aztec Ignition transcript as a
++        // backup: the same file on two hosts, so one of them being down does
++        // not stop the proof.
++        const urls = [
++            'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/trusted-setups/ultraPlonkTrustedSetup.dat',
++            'https://aztec-ignition.s3.amazonaws.com/MAIN%20IGNITION/monomial/transcript00.dat',
++        ];
++
++        // Downloaded to a temporary name, size-checked, then renamed; a cached
++        // file is trusted only against its size marker (dossier 2.0.2, 15).
++        let uri: string | undefined;
++        let failure: unknown;
++        for (const url of urls) {
++            try {
++                uri = await atomicCircuitDownload(url, fileUri, false, opts?.onDownloadingProgress);
++                break;
++            } catch (e: any) {
++                failure = e;
++                // A full disk is full for every host: no second 300 MB attempt.
++                if (/no space left on device|enospc|disk is full/i.test(String(e?.message ?? e))) break;
++            }
+         }
+-
+-        const uri = await NoirCircuitParams.getTrustedSetupUri();
+-
+         if (!uri) {
+-            throw new Error('Failed to download trusted setup');
++            throw failure;
+         }
+ 
+         return uri;
+@@ -116,26 +116,9 @@ export class NoirCircuitParams {
+         ) => void;
+     }): Promise<string> {
+         const fileName = `${FileSystem.documentDirectory}/noir/${this.name}-bytecode.json`;
+-        const downloadResumable = FileSystem.createDownloadResumable(
+-            this.byteCodeUri,
+-            fileName,
+-            {},
+-            (downloadProgress) => {
+-                opts?.onDownloadingProgress?.(downloadProgress);
+-            },
+-        );
+-
+-        if (!(await NoirCircuitParams.getByteCodeUri(fileName))) {
+-            await downloadResumable.downloadAsync();
+-        }
+-
+-        const uri = await NoirCircuitParams.getByteCodeUri(fileName);
+-
+-        if (!uri) {
+-            throw new Error(
+-                `Failed to download bytecode for noir circuit ${this.name}`,
+-            );
+-        }
++        // A truncated cached bytecode is never trusted: validated (or its .ok
++        // marker checked), else downloaded again atomically (dossier 2.0.2, 15).
++        const uri = await atomicCircuitDownload(this.byteCodeUri, fileName, true, opts?.onDownloadingProgress);
+ 
+         const byteCode = await FileSystem.readAsStringAsync(uri);
+ 
+@@ -186,32 +169,32 @@ export class NoirCircuitParams {
+ const supportedNoirCircuits: NoirCircuitParams[] = [
+     new NoirCircuitParams(
+         'query_identity',
+-        'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/query_identity_td1.json',
++        'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/query_identity_td1.json',
+         24,
+     ),
+     new NoirCircuitParams(
+         'register_light_160',
+-        'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_160.json',
++        'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_160.json',
+         3,
+     ),
+     new NoirCircuitParams(
+         'register_light_224',
+-        'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_224.json',
++        'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_224.json',
+         3,
+     ),
+     new NoirCircuitParams(
+         'register_light_256',
+-        'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_256.json',
++        'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_256.json',
+         3,
+     ),
+     new NoirCircuitParams(
+         'register_light_384',
+-        'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_384.json',
++        'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_384.json',
+         3,
+     ),
+     new NoirCircuitParams(
+         'register_light_512',
+-        'https://storage.googleapis.com/rarimo-store/passport-zk-circuits-noir/id_cards/register_lite_512.json',
++        'https://rarimo-circuits.nyc3.cdn.digitaloceanspaces.com/passport-zk-circuits-noir/id_cards/register_lite_512.json',
+         3,
+     ),
+ ]
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/helpers/CircuitSuite.ts b/node_modules/@rarimo/rarime-rn-sdk/src/helpers/CircuitSuite.ts
 new file mode 100644
 index 0000000..9066c70
@@ -2522,4 +2997,236 @@ index 0000000..e488cc5
 +  // iOS fallback: any RSA AA without an exact row defaults to staticId=1.
 +  if (candidate.algorithm === CircuitAlgorithm.RSA) return 1;
 +  return null;
++}
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/helpers/circuitFiles.ts b/node_modules/@rarimo/rarime-rn-sdk/src/helpers/circuitFiles.ts
+new file mode 100644
+index 0000000..62d04a6
+--- /dev/null
++++ b/node_modules/@rarimo/rarime-rn-sdk/src/helpers/circuitFiles.ts
+@@ -0,0 +1,121 @@
++// Atomic, validated circuit cache (dossier 2.0.2, item 15 / R9; plan D12,
++// merged with the app's markers).
++//
++// The SDK used to download straight to the final name and trust any file
++// present there, so a download interrupted at 670 KB left a bytecode file that
++// every later launch reported as cached and the proof failed on for ever
++// (2026-09-19T17-02-53-549Z). Now:
++//   - a download goes to `<name>.partial`, is checked, and only then renamed;
++//   - a cached bytecode is trusted when its `.ok` marker holds its size (the
++//     marker the app's utils/circuit-preload.ts writes too), else validated
++//     once and the marker written; a bytecode that fails is deleted and
++//     fetched again;
++//   - the trusted setup (150 to 300 MB) is never read in JavaScript: its size
++//     is compared with the `.size` marker. A setup from before the markers,
++//     without one, is kept if it is at least 50 MB (the app's rule), so no
++//     one downloads 300 MB again because of this update.
++import * as FileSystem from "expo-file-system/legacy";
++import { validateCircuitJson } from "./circuitValidation";
++
++const MIN_TRUSTED_SETUP_BYTES = 50 * 1024 * 1024;
++const downloads = new Map<string, Promise<string>>();
++
++const okMarker = (uri: string) => uri + ".ok";
++const sizeMarker = (uri: string) => uri + ".size";
++
++async function readSmall(uri: string): Promise<string | null> {
++  try {
++    const info = await FileSystem.getInfoAsync(uri);
++    if (!info.exists) return null;
++    return await FileSystem.readAsStringAsync(uri);
++  } catch {
++    return null;
++  }
++}
++
++async function removeQuietly(uri: string): Promise<void> {
++  try {
++    await FileSystem.deleteAsync(uri, { idempotent: true });
++  } catch {}
++}
++
++/** True when the file at `uri` can be handed to the prover as is. */
++export async function validCircuitFile(uri: string, bytecode: boolean): Promise<boolean> {
++  const info = await FileSystem.getInfoAsync(uri);
++  if (!info.exists) return false;
++  const size = info.size ?? 0;
++  try {
++    if (!bytecode) {
++      const recorded = parseInt((await readSmall(sizeMarker(uri))) ?? "", 10);
++      return Number.isFinite(recorded) && recorded > 0
++        ? size === recorded
++        : size >= MIN_TRUSTED_SETUP_BYTES;
++    }
++    if ((await readSmall(okMarker(uri))) === String(size)) return true;
++    await validateCircuitJson(await FileSystem.readAsStringAsync(uri));
++    await FileSystem.writeAsStringAsync(okMarker(uri), String(size));
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++/**
++ * The file at `uri`, downloaded from `url` if the cached one is missing or
++ * invalid. Concurrent calls for the same file share one download. Throws
++ * [CIRCUIT_UNAVAILABLE] when the download is incomplete or invalid; nothing
++ * is published under `uri` then.
++ */
++export async function atomicCircuitDownload(
++  url: string,
++  uri: string,
++  bytecode: boolean,
++  progress?: (event: FileSystem.DownloadProgressData) => void
++): Promise<string> {
++  const running = downloads.get(uri);
++  if (running) return running;
++  const work = (async () => {
++    if (await validCircuitFile(uri, bytecode)) return uri;
++    await removeQuietly(uri);
++    await removeQuietly(bytecode ? okMarker(uri) : sizeMarker(uri));
++    const temporary = uri + ".partial";
++    await removeQuietly(temporary);
++    let expected = 0;
++    try {
++      const result = await FileSystem.createDownloadResumable(url, temporary, {}, (p) => {
++        if (p.totalBytesExpectedToWrite > 0) expected = p.totalBytesExpectedToWrite;
++        progress?.(p);
++      }).downloadAsync();
++      if (!result || result.status !== 200) throw new Error("[CIRCUIT_UNAVAILABLE] download failed");
++      const headers: Record<string, string> = (result.headers as any) || {};
++      expected = Number(headers["Content-Length"] || headers["content-length"]) || expected;
++      const info = await FileSystem.getInfoAsync(temporary);
++      const size = info.exists ? info.size ?? 0 : 0;
++      if (!info.exists || (expected > 0 && size !== expected)) {
++        throw new Error("[CIRCUIT_UNAVAILABLE] download truncated");
++      }
++      if (bytecode) {
++        try {
++          await validateCircuitJson(await FileSystem.readAsStringAsync(temporary));
++        } catch {
++          throw new Error("[CIRCUIT_UNAVAILABLE] bytecode invalid");
++        }
++      } else if (size < MIN_TRUSTED_SETUP_BYTES) {
++        throw new Error("[CIRCUIT_UNAVAILABLE] trusted setup too small");
++      }
++      // Marker first: a crash between the two leaves a marker without a
++      // file, which reads as "not cached".
++      await FileSystem.writeAsStringAsync(bytecode ? okMarker(uri) : sizeMarker(uri), String(size));
++      await FileSystem.moveAsync({ from: temporary, to: uri });
++      return uri;
++    } finally {
++      await removeQuietly(temporary);
++    }
++  })();
++  downloads.set(uri, work);
++  try {
++    return await work;
++  } finally {
++    if (downloads.get(uri) === work) downloads.delete(uri);
++  }
++}
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/helpers/circuitValidation.ts b/node_modules/@rarimo/rarime-rn-sdk/src/helpers/circuitValidation.ts
+new file mode 100644
+index 0000000..52c17ec
+--- /dev/null
++++ b/node_modules/@rarimo/rarime-rn-sdk/src/helpers/circuitValidation.ts
+@@ -0,0 +1,99 @@
++// Circuit JSON validation for the atomic circuit cache (dossier 2.0.2, item
++// 15 / R9; plan D12).
++//
++// Validates the whole JSON incrementally and requires a non-empty top-level
++// "bytecode" string, without building the parsed object beside its source.
++// Yields a macrotask every 16 ms, and pauses entirely while the gate says no
++// (the app closes it while an NFC read owns the phone). Nothing from the file
++// is ever logged.
++let gate: () => boolean = () => true;
++
++/** The app sets this once: validation pauses while it returns false. */
++export const setCircuitValidationGate = (fn: () => boolean): void => {
++  gate = fn;
++};
++
++const fail = (): never => {
++  throw new Error("CIRCUIT_UNAVAILABLE");
++};
++
++export async function validateCircuitJson(text: string): Promise<void> {
++  let i = 0;
++  let lastYield = Date.now();
++  let bytecode = false;
++  const whitespace = () => {
++    while (i < text.length && /[ \t\r\n]/.test(text[i])) i++;
++  };
++  async function yieldIfNeeded() {
++    if (!gate() || Date.now() - lastYield >= 16) {
++      do {
++        await new Promise((r) => setTimeout(r, gate() ? 0 : 50));
++      } while (!gate());
++      lastYield = Date.now();
++    }
++  }
++  async function string(capture = false): Promise<string | boolean> {
++    if (text[i++] !== '"') fail();
++    const start = i - 1;
++    while (i < text.length) {
++      const c = text[i++];
++      if (c === '"') return capture ? JSON.parse(text.slice(start, i)) : i - start > 2;
++      if (c.charCodeAt(0) < 32) fail();
++      if (c === "\\") {
++        const escape = text[i++];
++        if (escape === "u") {
++          if (!/^[\da-f]{4}$/i.test(text.slice(i, i + 4))) fail();
++          i += 4;
++        } else if (!escape || !'"\\/bfnrt'.includes(escape)) fail();
++      }
++      if (i % 4096 < 6) await yieldIfNeeded();
++    }
++    return fail();
++  }
++  async function value(depth = 0, isBytecode = false): Promise<void> {
++    if (depth > 200) fail();
++    await yieldIfNeeded();
++    whitespace();
++    const c = text[i];
++    if (c === '"') {
++      const nonEmpty = await string();
++      if (isBytecode) bytecode = nonEmpty === true;
++      return;
++    }
++    if (isBytecode) fail();
++    if (c === "{" || c === "[") {
++      const object = c === "{";
++      const end = object ? "}" : "]";
++      i++;
++      whitespace();
++      if (text[i] === end) {
++        i++;
++        return;
++      }
++      for (;;) {
++        let key: string | boolean | undefined;
++        if (object) {
++          whitespace();
++          key = await string(depth === 0);
++          whitespace();
++          if (text[i++] !== ":") fail();
++        }
++        await value(depth + 1, depth === 0 && key === "bytecode");
++        whitespace();
++        if (text[i] === end) {
++          i++;
++          return;
++        }
++        if (text[i++] !== ",") fail();
++      }
++    }
++    const match = text
++      .slice(i, i + 128)
++      .match(/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/);
++    if (!match) fail();
++    i += match![0].length;
++  }
++  await value();
++  whitespace();
++  if (i !== text.length || !bytecode) fail();
 +}

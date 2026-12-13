@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next';
 import { Buffer } from 'buffer';
 import { ensureCircuitsReady } from '@/utils/circuit-preload';
 import { castMainnetVote } from '@/utils/mainnet-vote-flow';
+import { GROTH16_PASSPORT_VOTE_AVAILABLE } from '@/utils/vote-calldata';
 import { getOrCreatePrivateKey } from '@/utils/identity';
 import { waitForVoteReceipt } from '@/utils/vote-confirmation';
 import { isServiceUnavailableError } from '@/utils/relayer-errors';
@@ -178,6 +179,19 @@ const Step11: React.FC<Step11Props> = ({
           const p = passport!;
           const proposal = proposalInfo!;
           const ai = answerIndex!;
+
+          // Mainnet moved to Gnosis in November 2026. BioPassportVoting there
+          // verifies Noir proofs (`executeNoir`) and the relayer serves no
+          // /v2/vote, so the Groth16 pipeline below has nothing to talk to.
+          // Stop before the proof rather than after a long download and a
+          // relayer 404. Remove once passports vote through the Noir path.
+          if (!GROTH16_PASSPORT_VOTE_AVAILABLE) {
+            console.warn('[Step11][mainnet] passport vote not available on Gnosis yet (Groth16 path retired)');
+            hasCalledCallback.current = true;
+            setStatusText(t('voting.passportVoteUnavailable'));
+            onError?.(t('voting.passportVoteUnavailable'));
+            return;
+          }
 
           setStatusText(t('voting.step11Preparing'));
           const mrzData = p.getMRZData();

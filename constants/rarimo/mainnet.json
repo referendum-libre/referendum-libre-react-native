@@ -1,27 +1,30 @@
 {
+  "chainId": 100,
   "rarime": {
     "contractsConfiguration": {
-      "stateKeeperAddress": "0x61aa5b68D811884dA4FEC2De4a7AA0464df166E1",
-      "registerSimpleContractAddress": "0x497D6957729d3a39D43843BD27E6cbD12310F273",
-      "poseidonSmtAddress": "0x479F84502Db545FA8d2275372E0582425204A879"
+      "stateKeeperAddress": "0x5228826C38D322302470463346dc60341F52b6b9",
+      "registerSimpleContractAddress": "0x0000000000000000000000000000000000000000",
+      "poseidonSmtAddress": "0xF8432966Cc9e34673f707F85cB30789d227FCF2a"
     },
     "apiConfiguration": {
-      "jsonRpcEvmUrl": "https://l2.rarimo.com",
-      "rarimeApiUrl": "https://api.app.rarime.com"
+      "jsonRpcEvmUrl": "https://rpc.gnosischain.com",
+      "rarimeApiUrl": "https://do.rarimo.com"
     }
   },
   "freedomTool": {
     "contracts": {
-      "proposalStateAddress": "0x9C4b84a940C9D3140a1F40859b3d4367DC8d099a"
+      "proposalStateAddress": "0xa85352098017095e3e0B21B3c4864967A9cf44E3"
     },
     "api": {
-      "ipfsUrl": "https://ipfs.rarimo.com",
-      "votingRelayerUrl": "https://api.freedomtool.org",
-      "votingRpcUrl": "https://l2.rarimo.com"
+      "ipfsUrl": "https://do.rarimo.com",
+      "votingRelayerUrl": "https://do.rarimo.com",
+      "votingRpcUrl": "https://rpc.gnosischain.com"
     }
   },
-  "registrationContractAddress": "0x11BB4B14AA6e4b836580F3DBBa741dD89423B971",
-  "certPoseidonSmtAddress": "0xA8b350d699632569D5351B20ffC1b31202AcEDD8",
-  "explorerTxBaseUrl": "https://scan.rarimo.com/tx/",
+  "registrationContractAddress": "0x31002550646F755A5BCcC2b45150524fC9675e34",
+  "certPoseidonSmtAddress": "0x1CF1D4f237e2b92E8EC1eC705b556e6841125dC4",
+  "bioPassportVotingAddress": "0x078EE3866175D8c14E4b9D21B3cD20909B5b6D14",
+  "idCardVotingAddress": "0x5f7Df1Cd31646438F08a6B36C41D3555728693Aa",
+  "explorerTxBaseUrl": "https://gnosisscan.io/tx/",
   "defaultProposalId": "1"
 }

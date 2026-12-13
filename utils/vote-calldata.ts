@@ -37,10 +37,20 @@ import type { Network } from '@/constants/rarimo/config';
 import { FREEDOM_TOOL_MAINNET_CONFIG } from '@/constants/rarimo/config';
 import type { Groth16Proof } from '@/utils/groth16-vote';
 
-/** Deployed Mainnet BioPassportVoting (the proposal's `votingWhitelist[0]`).
- * Verified live as of 2026-05-19 against proposal #47. */
+/** BioPassportVoting on Rarimo's former L2 (chain 7368) — the only contract
+ * that ever exposed the Groth16 `vote(...)` this file encodes. The L2 was
+ * shut down in November 2026; on Gnosis the passport voting contract
+ * (constants/rarimo/mainnet.json `bioPassportVotingAddress`) takes Noir
+ * proofs through `executeNoir` and the relayer has no /v2/vote. Kept as the
+ * historical target so this file stays self-consistent until the passport
+ * vote is redone on the Noir path; nothing reaches it while
+ * GROTH16_PASSPORT_VOTE_AVAILABLE is false. */
 export const MAINNET_BIO_PASSPORT_VOTING_ADDRESS =
-  '0x8Dea8065888A14F66ba9Fb944353d898663863cf';
+  '0x8Dea8065888A14F66ba9Fb944353d898663863cf'; // nosec: archived public contract address
+
+/** Whether the Groth16 passport vote can reach a live contract. False since
+ * the move to Gnosis; Step 11 stops before generating a proof. */
+export const GROTH16_PASSPORT_VOTE_AVAILABLE = false;
 
 /** Minimal ABI fragment for the deployed BioPassportVoting `vote(...)`.
  *
