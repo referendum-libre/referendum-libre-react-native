@@ -114,6 +114,7 @@
     "badgeOngoing": "Vote en cours",
     "docTagPassport": "Passeport",
     "docTagIdCard": "Carte d'identité",
+    "docTagUnknown": "Document non reconnu",
     "badgeSoon": "Bientôt",
     "badgeFinished": "Terminé",
     "votes": "Votes",
@@ -210,6 +211,13 @@
     "step11VoteSubmitted": "Vote soumis !",
     "step11Confirming": "Confirmation de l'enregistrement…",
     "voteNotRegistered": "Votre vote n'a pas pu être enregistré sur la blockchain. La transaction a échoué. Veuillez réessayer.",
+    "voteErrors": {
+      "needsPassport": "Cette question se vote avec un passeport. Le document scanné est une carte d'identité : revenez à l'accueil et choisissez la question ouverte aux cartes d'identité, ou recommencez avec votre passeport.",
+      "needsIdCard": "Cette question se vote avec une carte d'identité. Le document scanné est un passeport : revenez à l'accueil et choisissez la question ouverte aux passeports, ou recommencez avec votre carte d'identité.",
+      "citizenship": "Cette question n'est pas ouverte à la nationalité inscrite sur votre document.",
+      "multiQuestion": "Cette question comporte plusieurs parties, ce que cette version de l'application ne sait pas encore voter.",
+      "contractUnknown": "Cette version de l'application ne reconnaît pas le contrat de vote de cette question. Mettez l'application à jour."
+    },
     "step12PendingTitle": "Vote soumis, confirmation en attente.",
     "step12PendingDescription": "Votre vote a été transmis mais n'est pas encore confirmé sur la blockchain. Vérifiez son enregistrement dans l'onglet « Vérifier » avec votre numéro de série.",
     "step11Preparing": "Préparation...",

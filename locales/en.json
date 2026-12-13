@@ -114,6 +114,7 @@
     "badgeOngoing": "Voting open",
     "docTagPassport": "Passport",
     "docTagIdCard": "ID Card",
+    "docTagUnknown": "Unrecognised document",
     "badgeSoon": "Soon",
     "badgeFinished": "Ended",
     "votes": "Votes",
@@ -210,6 +211,13 @@
     "step11VoteSubmitted": "Vote submitted!",
     "step11Confirming": "Confirming registration…",
     "voteNotRegistered": "Your vote could not be registered on the blockchain. The transaction failed. Please try again.",
+    "voteErrors": {
+      "needsPassport": "This question is voted on with a passport. The scanned document is an ID card: go back to the home screen and pick the question open to ID cards, or start again with your passport.",
+      "needsIdCard": "This question is voted on with an ID card. The scanned document is a passport: go back to the home screen and pick the question open to passports, or start again with your ID card.",
+      "citizenship": "This question is not open to the nationality on your document.",
+      "multiQuestion": "This question has several parts, which this version of the app cannot vote on yet.",
+      "contractUnknown": "This version of the app does not recognise this question's voting contract. Please update the app."
+    },
     "step12PendingTitle": "Vote submitted, awaiting confirmation.",
     "step12PendingDescription": "Your vote was transmitted but is not yet confirmed on the blockchain. Check its registration in the \"Verify\" tab using your serial number.",
     "step11Preparing": "Preparing…",

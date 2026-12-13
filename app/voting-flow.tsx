@@ -19,6 +19,7 @@ import { registerHeavyBundledCircuits, BUNDLED_CIRCUIT_NAMES } from '@/utils/reg
 import { getOrCreatePrivateKey } from '@/utils/identity';
 import { findCachedProposal } from '@/utils/proposal-cache';
 import { isPassportVotingTarget } from '@/utils/voteResults';
+import { documentOfContract } from '@/utils/vote-eligibility';
 import { useTranslation } from 'react-i18next';
 import type { PassportData } from '@/modules/e-document';
 
@@ -735,6 +736,7 @@ export default function VotingFlowScreen() {
                     passport={passportRef.current ?? undefined}
                     freedomTool={freedomToolRef.current ?? undefined}
                     network={network}
+                    expectedDocument={documentOfContract(network, proposalInfo?.sendVoteContractAddress)}
                   />
                 ) : spacer('s7'),
                 show(7) ? (

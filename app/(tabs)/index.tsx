@@ -27,6 +27,7 @@ import {
   type ProposalIndex,
 } from '@/utils/proposal-index';
 import { computeVoteResults, isFrenchCompatible, isPassportVotingTarget } from '@/utils/voteResults';
+import { documentOfContract } from '@/utils/vote-eligibility';
 import { shouldShowUpdateNotice, UPDATE_NOTICE_DISMISSED_KEY } from '@/utils/update-notice';
 import UpdateNoticeBanner from '@/components/UpdateNoticeBanner';
 import { consumePendingVote } from '@/utils/post-vote-refresh';
@@ -563,9 +564,16 @@ export default function AccueilScreen() {
   const eligibleProposals = useMemo(
     () => {
       if (devMode) return proposals;
-      return proposals.filter(isFrenchCompatible);
+      // On Mainnet, also hide a proposal whose voting contract this build
+      // does not know: it could not say which document votes on it.
+      return proposals.filter(
+        (p) =>
+          isFrenchCompatible(p) &&
+          (network !== 'mainnet' ||
+            documentOfContract(network, p.sendVoteContractAddress) !== null),
+      );
     },
-    [proposals, devMode]
+    [proposals, devMode, network]
   );
   const activeProposals = useMemo(() => eligibleProposals.filter(isActive), [eligibleProposals]);
   const pastProposals = useMemo(() => eligibleProposals.filter(p => !isActive(p)), [eligibleProposals]);
@@ -702,15 +710,18 @@ export default function AccueilScreen() {
                   accepts a passport or an ID card, and for which country.
                   Tag the doc type by voting contract, not selector:
                   selector is a field-reveal bitmask shared by ID and
-                  passport proposals (e.g. 39457 appears on both). The
-                  authoritative signal is sendVoteContractAddress —
-                  BioPassportVoting → passport, everything else (currently
-                  IDCardVoting `0x7d73…`) → ID card. */}
+                  passport proposals. A proposal is for one document type;
+                  the same question for the other type is a separate
+                  entry with its own tally. */}
               <View style={styles.docTagBadge}>
                 <Text style={styles.docTagText}>
-                  {isPassportVotingTarget(p)
-                    ? t('home.docTagPassport')
-                    : t('home.docTagIdCard')}
+                  {(() => {
+                    const doc = documentOfContract(network, p.sendVoteContractAddress);
+                    if (doc === 'passport') return t('home.docTagPassport');
+                    if (doc === 'idCard') return t('home.docTagIdCard');
+                    // Testnet pins no contract: keep the historical default.
+                    return network === 'mainnet' ? t('home.docTagUnknown') : t('home.docTagIdCard');
+                  })()}
                   {p.criteria.citizenshipWhitelist.length > 0
                     ? ' ' + p.criteria.citizenshipWhitelist.map((c: bigint | string) => {
                         try {

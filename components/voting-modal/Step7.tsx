@@ -16,6 +16,8 @@ import {
   type HeavyNoirProof,
 } from '@/utils/register-via-noir';
 import { heavyCircuitNameForDg1 } from '@/utils/heavy-circuits';
+import { docTypeFromDg1 } from '@/utils/passport-key-db';
+import { refusalMessageKey, type VoteDocument } from '@/utils/vote-eligibility';
 import { runRegistration, isTransientRpcError } from '@/utils/registration-submission';
 import {
   armPendingSlot,
@@ -94,6 +96,10 @@ interface Step7Props {
    * 'testnet' falls back to the SDK's light register path (Q-testnet, still
    * broken for TD3 but kept around as a smoke test for the rest of the flow). */
   network?: Network;
+  /** The document the proposal's voting contract accepts, when this build
+   * knows that contract. A different scanned document is refused here,
+   * before registration and long before the vote proof. */
+  expectedDocument?: VoteDocument | null;
 }
 
 const Step7: React.FC<Step7Props> = ({
@@ -108,6 +114,7 @@ const Step7: React.FC<Step7Props> = ({
   passport,
   freedomTool,
   network = 'testnet',
+  expectedDocument,
 }) => {
   const { t } = useTranslation();
   const colors = useColors();
@@ -206,6 +213,17 @@ const Step7: React.FC<Step7Props> = ({
         } catch (e: any) {
           console.error('[Step7] SOD algo extraction failed:', e?.message ?? e);
         }
+        // A proposal is for one document type. If the chip is the other
+        // type, stop now: registering it would succeed, and the vote would
+        // then be refused by the contract after a long proof.
+        const scannedDocument = docTypeFromDg1(passport.dataGroup1);
+        if (expectedDocument && scannedDocument && scannedDocument !== expectedDocument) {
+          console.log(`[Step7] document mismatch: proposal needs ${expectedDocument}, scanned ${scannedDocument}`);
+          throw new Error(
+            '[VOTE_INELIGIBLE] ' + t(refusalMessageKey('wrong-document', expectedDocument)),
+          );
+        }
+
         setStatusText(t('voting.step7CheckingStatus'));
         const status = await withRetry(
           () => rarime.getDocumentStatus(passport),

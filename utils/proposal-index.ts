@@ -22,7 +22,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ed25519 } from '@noble/curves/ed25519';
-import type { Network } from '@/constants/rarimo/config';
+import { MAINNET_CHAIN_ID, type Network } from '@/constants/rarimo/config';
 import {
   PROPOSAL_INDEX_PUBLIC_KEY_HEX,
   PROPOSAL_INDEX_VERIFICATION_REQUIRED,
@@ -54,6 +54,11 @@ interface NetworkBlock {
   /** Proposal IDs shown only when dev mode is on. Used to surface QA
    * scrutins without exposing them to ordinary voters. */
   devOnly: string[];
+  /** Chain the IDs belong to. Proposal IDs are per chain: when Mainnet moved
+   * from the Rarimo L2 (7368) to Gnosis (100) in November 2026, the same
+   * numbers started naming other people's proposals. A Mainnet block that
+   * does not state the chain this build talks to is ignored. */
+  chainId?: number;
 }
 
 const INDEX_URL = process.env.EXPO_PUBLIC_PROPOSAL_INDEX_URL!;
@@ -71,7 +76,8 @@ const SUPPORTED_VERSION = 1;
 // online.
 const BUNDLED_FALLBACK: ProposalIndex = {
   version: SUPPORTED_VERSION,
-  mainnet: { active: ['57'], devOnly: ['50','38', '47', '49'] },
+  // No proposal of ours exists on Gnosis yet; the published index adds them.
+  mainnet: { chainId: MAINNET_CHAIN_ID, active: [], devOnly: [] },
   testnet: { active: [], devOnly: [] },
 };
 
@@ -87,7 +93,11 @@ function validate(parsed: unknown): ProposalIndex | null {
     if (!b || typeof b !== 'object') return null;
     const x = b as Record<string, unknown>;
     if (!isStringArray(x.active) || !isStringArray(x.devOnly)) return null;
-    return { active: x.active, devOnly: x.devOnly };
+    return {
+      active: x.active,
+      devOnly: x.devOnly,
+      ...(typeof x.chainId === 'number' ? { chainId: x.chainId } : {}),
+    };
   };
   const mainnet = validateBlock(o.mainnet);
   const testnet = validateBlock(o.testnet);
@@ -245,5 +255,11 @@ export function idsForNetwork(
   devMode: boolean,
 ): string[] {
   const block = idx[network];
+  if (network === 'mainnet' && block.chainId !== MAINNET_CHAIN_ID) {
+    // An index written for the retired L2 (or with no chain stated): its IDs
+    // would point at unrelated proposals on Gnosis. Show nothing instead.
+    console.log(`[proposal-index] mainnet block is for chain ${block.chainId ?? 'unstated'}, not ${MAINNET_CHAIN_ID} — ignoring its IDs`);
+    return [];
+  }
   return [...block.active, ...(devMode ? block.devOnly : [])];
 }

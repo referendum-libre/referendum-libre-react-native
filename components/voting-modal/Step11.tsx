@@ -16,6 +16,12 @@ import {
   decideBeforeAttempt,
   voteAttemptKey,
 } from '@/utils/vote-attempt';
+import { docTypeFromDg1 } from '@/utils/passport-key-db';
+import {
+  checkVoteEligibility,
+  documentOfContract,
+  refusalMessageKey,
+} from '@/utils/vote-eligibility';
 import { waitForVoteReceipt } from '@/utils/vote-confirmation';
 import { isServiceUnavailableError } from '@/utils/relayer-errors';
 import { isStorageFullError } from '@/utils/storage-errors';
@@ -183,6 +189,29 @@ const Step11: React.FC<Step11Props> = ({
         // A proposal is for one document type. Voting with the other type
         // is refused by the contract; Step 9 should not offer it.
         // ----------------------------------------------------------------
+        // Local refusal before anything is proved or sent: wrong document
+        // for this proposal, closed dates, nationality outside the whitelist.
+        const scannedDocument = docTypeFromDg1(passport!.dataGroup1);
+        if (scannedDocument) {
+          const verdict = checkVoteEligibility(proposalInfo!, scannedDocument, {
+            network,
+            citizenship: passport!.getMRZData().issuingCountry,
+          });
+          if (!verdict.ok) {
+            console.log(`[Step11] proposal #${proposalInfo!.id} refused locally before the proof: ${verdict.reason}`);
+            hasCalledCallback.current = true;
+            const msg = t(
+              refusalMessageKey(
+                verdict.reason,
+                documentOfContract(network, proposalInfo!.sendVoteContractAddress),
+              ),
+            );
+            setStatusText(msg);
+            onError?.(msg);
+            return;
+          }
+        }
+
         const before = await decideBeforeAttempt({ key: outcomeKey, read: readAlreadyVoted });
         if (before === 'success-pending') {
           finishPending();
