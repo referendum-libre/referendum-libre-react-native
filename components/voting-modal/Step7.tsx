@@ -16,6 +16,7 @@ import {
   type HeavyNoirProof,
 } from '@/utils/register-via-noir';
 import { heavyCircuitNameForDg1 } from '@/utils/heavy-circuits';
+import { assertProverCanRun, DEVICE_UNSUPPORTED } from '@/utils/device-support';
 import { docTypeFromDg1 } from '@/utils/passport-key-db';
 import { refusalMessageKey, type VoteDocument } from '@/utils/vote-eligibility';
 import { runRegistration, isTransientRpcError } from '@/utils/registration-submission';
@@ -374,29 +375,19 @@ const Step7: React.FC<Step7Props> = ({
                 : undefined,
             });
 
-            // Diagnostic probe BEFORE the Noir prover runs: the SDK's
-            // noir.aar swallows System.loadLibrary("noir_java") failures
-            // into System.err (logcat only), so when the lib can't load,
-            // reports only show the generic "No implementation found for
-            // …setup_srs". This probe surfaces the REAL dlopen error into
-            // the JS log ring buffer (WitnesscalculatorModule.kt::
-            // probeNoirLibrary). Free when the library is healthy.
-            if (Platform.OS === 'android') {
-              try {
-                const { default: Witnesscalculator } = await import(
-                  '@modules/witnesscalculator/src/WitnesscalculatorModule'
-                );
-                const probe: unknown = (Witnesscalculator as any).probeNoirLibrary?.();
-                if (typeof probe === 'string' && probe !== 'ok') {
-                  console.error(`[noir-probe] System.loadLibrary("noir_java") FAILED: ${probe}`);
-                } else if (probe === 'ok') {
-                  console.log('[noir-probe] noir_java loads OK');
-                }
-              } catch (probeErr: any) {
-                // Older binary without the probe function — not an error.
-                console.log('[noir-probe] probe unavailable:', probeErr?.message ?? probeErr);
-              }
-            }
+            // Probe the Noir library BEFORE the prover runs. The SDK's
+            // noir.aar swallows System.loadLibrary("noir_java") failures, so
+            // a phone that cannot load it (unsupported ABI, 16 KB pages)
+            // used to fail a minute later with "No implementation found for
+            // …setup_srs". An explicit negative probe stops here, before
+            // anything is proved or sent, with a message that says so.
+            // Android only; a binary without the probe continues as before.
+            await assertProverCanRun(
+              t('voting.errors.unsupportedPhone', {
+                defaultValue:
+                  'Ce téléphone ne peut pas générer la preuve nécessaire au vote. Utilisez un téléphone compatible.',
+              }),
+            );
 
             ecSizeInBits = eDoc.sod.encapsulatedContent.length * 8;
             heavyProof = await proveWithCscaBootstrap(
@@ -511,12 +502,13 @@ const Step7: React.FC<Step7Props> = ({
         // [VOTE_INELIGIBLE] errors carry a French user-facing message that
         // we want to surface verbatim — formatRpcError would replace it
         // with a generic "an error occurred" string.
+        const isUnsupportedDevice = msg.startsWith(DEVICE_UNSUPPORTED);
         const isIneligible = msg.startsWith('[VOTE_INELIGIBLE]');
         // Disk-full / OOM (e.g. ENOSPC downloading the ~300 MB trusted setup,
         // 2026-06-11 reports) — a DEVICE problem: "try later" would be wrong
         // advice, and retrying without freeing space cannot succeed. Checked
         // before the service-down branch so it wins.
-        const isDeviceFull = !isIneligible && isStorageFullError(err);
+        const isDeviceFull = !isIneligible && !isUnsupportedDevice && isStorageFullError(err);
         // 5xx / network / confirmation-timeout → transient SERVER-side failure
         // (e.g. the registration relayer returning HTTP 500). Show an honest
         // "service temporarily unavailable, try again later" message instead of
@@ -536,9 +528,12 @@ const Step7: React.FC<Step7Props> = ({
           msg.startsWith(REGISTRATION_REVERT) || msg.startsWith(PROOF_GENERATION_FAILED);
         const isRegistrationOutcome = isPending || isBoundElsewhere || isRefused;
         const isServiceDown =
-          !isIneligible && !isDeviceFull && !isRegistrationOutcome && isServiceUnavailableError(err);
+          !isIneligible && !isDeviceFull && !isUnsupportedDevice && !isRegistrationOutcome &&
+          isServiceUnavailableError(err);
         let text: string;
-        if (isPending) {
+        if (isUnsupportedDevice) {
+          text = msg.slice(DEVICE_UNSUPPORTED.length).trim();
+        } else if (isPending) {
           text = t('voting.errors.registrationPending', {
             defaultValue:
               "Votre enregistrement a été envoyé mais n'est pas encore confirmé sur la blockchain. Patientez quelques minutes puis recommencez : il ne sera pas envoyé une seconde fois.",
@@ -573,7 +568,10 @@ const Step7: React.FC<Step7Props> = ({
         // handleVerificationError keeps the user on Step 7 with this message
         // when the 2nd arg is true, instead of setTimeout(handleNext) which
         // would walk into the vote.
-        const blocking = isIneligible || isDeviceFull || isServiceDown || isRegistrationOutcome;
+        // Every Step 7 failure keeps the user on Step 7 with its message.
+        // Moving on would walk an unregistered identity into a vote that
+        // cannot succeed, behind a generic error screen.
+        const blocking = true;
         setErrorMessage(text);
         onError?.(text, blocking, err);
       }

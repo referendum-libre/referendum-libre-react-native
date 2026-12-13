@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { View, Text, TextInput, TouchableOpacity, LayoutChangeEvent, Image, ScrollView, Keyboard, Platform } from 'react-native';
 import { createStepSpecificStyles } from './styles';
 import { useColors } from '@/constants/theme';
@@ -38,13 +38,21 @@ const Step5Can: React.FC<Step5CanProps> = ({ containerWidth, slideAreaHeight, is
   // "wrong document" path routes back here) so the user isn't confirming a
   // stale CAN from a previous attempt.
   useEffect(() => {
-    if (isActive) setCan('');
+    if (isActive) {
+      setCan('');
+      submittedRef.current = false;
+    }
   }, [isActive]);
 
+  const submittedRef = useRef(false);
   const isCanValid = can.length === CAN_LENGTH;
 
   const submit = () => {
-    if (!isCanValid) return;
+    // One submission per visit: the keyboard's "done" and the button both
+    // submit, and a double tap advanced the flow twice. Re-armed when the
+    // step becomes current again (this component stays mounted at step 6).
+    if (!isCanValid || submittedRef.current) return;
+    submittedRef.current = true;
     // Drop the number pad before the slide animation runs, otherwise it stays
     // up over Step 6's NFC screen.
     Keyboard.dismiss();

@@ -37,7 +37,7 @@ import {
   buildIcaoMasterTreeAsync,
   extractAuthorityKeyIdentifier,
   extractSubjectKeyIdentifier,
-  pemToDerList,
+  pemToDerListAsync,
   pubKeyBytesFromSpki,
   spkiFromCert,
   type IcaoMasterTree,
@@ -96,13 +96,19 @@ export async function ensureMastersCache(): Promise<CachedMasters> {
       encoding: FileSystem.EncodingType.UTF8,
     });
     const t0 = Date.now();
-    const cscaDers = pemToDerList(pem);
+    const cscaDers = await pemToDerListAsync(pem);
     console.log(`[csca-bootstrap] PEM parsed: ${cscaDers.length} CSCAs in ${Date.now() - t0}ms`);
 
     const t1 = Date.now();
     const bySki = new Map<string, MasterEntry>();
     let skipNoSki = 0;
+    let lastYield = Date.now();
     for (const der of cscaDers) {
+      // ASN.1 parsing of each certificate: yield so the UI keeps moving.
+      if (Date.now() - lastYield > 16) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        lastYield = Date.now();
+      }
       const ski = extractSubjectKeyIdentifier(der);
       if (!ski) { skipNoSki++; continue; }
       try {
