@@ -9,10 +9,11 @@ import { useNetwork } from '@/contexts/NetworkContext';
 import SettingsButton from '@/components/SettingsButton';
 import type { ProposalInfo } from '@rarimo/rarime-rn-sdk';
 
-// Function selector for the BioPassportVoting `vote(...)` wrapper on Mainnet
-// (TD3 Groth16 path). Computed from the ABI in utils/vote-calldata.ts:60-67;
-// matches the selector logged by Step11 when castMainnetVote succeeds.
-// Anything else is assumed to be the TD1 Noir path (executeTD1Noir).
+// Function selector of the legacy Groth16 `vote(...)` wrapper that
+// BioPassportVoting exposed on the Rarimo L2 (shut down November 2026). No
+// contract on Gnosis has it; kept so the decoder still names that shape.
+// Anything else is a Noir vote: executeNoir (passport) or executeTD1Noir
+// (ID card), which share one calldata layout.
 const BIO_PASSPORT_VOTE_SELECTOR = '0x11181976';
 
 const ShieldCheckIcon = ({ color, size = 20 }: { color: string; size?: number }) => (
@@ -75,11 +76,10 @@ interface LookupResult {
 /** Decode the proposalId + answerIndex out of a vote tx, branching by
  * function selector. Two distinct calldata shapes ship in production:
  *
- *   - `0x11181976` → BioPassportVoting.vote(...) on Mainnet (TD3 Groth16
- *     path; see utils/vote-calldata.ts:59-68 for the ABI source of truth).
- *   - Anything else → executeTD1Noir(bytes32, uint256, bytes, bytes) which
- *     wraps a (proposalId, uint256[] votes, userData) payload in bytes[2].
- *     Covers TD1 votes on both networks + TD3 testnet.
+ *   - `0x11181976` → legacy Groth16 BioPassportVoting.vote(...) (retired L2).
+ *   - Anything else → executeNoir / executeTD1Noir(bytes32, uint256, bytes,
+ *     bytes), which wrap a (proposalId, uint256[] votes, userData) payload
+ *     in bytes[2]. Every vote on Gnosis has this shape.
  */
 function decodeVoteCalldata(
   txData: string,

@@ -30,4 +30,19 @@ describe('bundled Noir register circuit', () => {
     const len = (n: string) => abi.find((x) => x.name === n)?.type.length;
     expect([len('dg1'), len('ec'), len('sa')]).toEqual([95, 313, 152]);
   });
+
+  it('ships the passport (TD3) vote circuit from passport-zk-circuits-noir v0.2.6', () => {
+    // Release asset `query_identity.json`. Its verification key matches the
+    // verifier held by BioPassportVoting on Gnosis (checked 2026-12-13).
+    // https://github.com/rarimo/passport-zk-circuits-noir/releases/tag/v0.2.6
+    const file = path.join(CIRCUITS_DIR, 'query_identity_td3.json');
+    const raw = readFileSync(file);
+    const sha256 = createHash('sha256').update(raw).digest('hex');
+    expect(sha256).toBe('ca873630c6b8ab0f4b6fd413ca25b3d5ffa85696a13b1f60c77e9a4a2e273391'); // nosec: public release-asset digest
+    const abi = JSON.parse(raw.toString()).abi;
+    expect(abi.parameters.find((x: { name: string }) => x.name === 'dg1').type.length).toBe(93);
+    // 23 public signals: the SDK reads the nullifier at 0, citizenship at 6,
+    // the registration root at 11 and the current date at 13.
+    expect(abi.return_type.abi_type.fields).toHaveLength(23);
+  });
 });

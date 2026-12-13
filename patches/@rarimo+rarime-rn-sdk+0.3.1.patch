@@ -1,8 +1,63 @@
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/Freedomtool.d.ts b/node_modules/@rarimo/rarime-rn-sdk/build/Freedomtool.d.ts
+index d10400f..3909ede 100644
+--- a/node_modules/@rarimo/rarime-rn-sdk/build/Freedomtool.d.ts
++++ b/node_modules/@rarimo/rarime-rn-sdk/build/Freedomtool.d.ts
+@@ -2,6 +2,8 @@ import { ProposalInfo } from "./types/proposal";
+ import { Rarime } from "./Rarime";
+ import { RarimePassport } from "./RarimePassport";
+ export declare const MRZ_ZERO_DATE = 52983525027888n;
++/** Bound on the vote POST and its body read (dossier 2.0.2, 3 e). */
++export declare const VOTE_POST_TIMEOUT_MS = 90000;
+ export interface FreedomToolAPIConfiguration {
+     ipfsUrl: string;
+     votingRelayerUrl: string;
+@@ -12,6 +14,9 @@ export interface SubmitProposalParams {
+     proposalInfo: ProposalInfo;
+     rarime: Rarime;
+     passport: RarimePassport;
++    /** YYMMDD (UTC) this attempt uses for the age pre-check and the proof's
++     * current_date. Defaults to today in UTC, read once. */
++    currentDate?: string;
+ }
+ export interface FreedomToolContractsConfiguration {
+     proposalStateAddress: string;
+@@ -19,14 +24,16 @@ export interface FreedomToolContractsConfiguration {
+ export interface FreedomToolConfiguration {
+     contracts: FreedomToolContractsConfiguration;
+     api: FreedomToolAPIConfiguration;
++    /** IPFS metadata by CID, used when the IPFS fetch fails. */
++    fallbackMetadata?: Readonly<Record<string, unknown>>;
+ }
+ export declare class FreedomTool {
+     private config;
+     constructor(config: FreedomToolConfiguration);
+     getProposalInfo(proposalId: string): Promise<ProposalInfo>;
+     isAlreadyVoted(proposalInfo: ProposalInfo, rarime: Rarime): Promise<boolean>;
+-    verify(proposalInfo: ProposalInfo, passport: RarimePassport, rarime: Rarime): Promise<void>;
+-    submitProposal({ answers, proposalInfo: proposalInfo, rarime, passport, }: SubmitProposalParams): Promise<string>;
++    verify(proposalInfo: ProposalInfo, passport: RarimePassport, rarime: Rarime, currentDate?: string): Promise<void>;
++    submitProposal({ answers, proposalInfo: proposalInfo, rarime, passport, currentDate, }: SubmitProposalParams): Promise<string>;
+     private getProposalRules;
+     private getProposalInfoFromContracts;
+     private getProposalMetadata;
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/Freedomtool.js b/node_modules/@rarimo/rarime-rn-sdk/build/Freedomtool.js
-index 2719106..0f84920 100644
+index 2719106..cfc3d8e 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/Freedomtool.js
 +++ b/node_modules/@rarimo/rarime-rn-sdk/build/Freedomtool.js
-@@ -12,9 +12,29 @@ export class FreedomTool {
+@@ -2,19 +2,113 @@ import { AbiCoder, JsonRpcProvider, keccak256, toBeHex, toBigInt, zeroPadValue,
+ import { IDCardVoting__factory, PoseidonSMT__factory, ProposalsState__factory, } from "./types";
+ import { Time } from "@distributedlab/tools";
+ import { createIDCardVotingContract } from "./helpers/contracts";
++import { mrzDateOrUtcToday } from "./Rarime";
+ const ROOT_VALIDITY = 3600n;
+ const UINT32_MAX = 2n ** 32n - 1n;
+ const UINT64_MAX = 2n ** 64n - 1n;
+ export const MRZ_ZERO_DATE = 52983525027888n; // "000000"
++/** Bound on the vote POST and its body read (dossier 2.0.2, 3 e). */
++export const VOTE_POST_TIMEOUT_MS = 90000;
+ export class FreedomTool {
+     config;
+     constructor(config) {
          this.config = config;
      }
      async getProposalInfo(proposalId) {
@@ -19,11 +74,82 @@ index 2719106..0f84920 100644
 +            console.error(`[SDK][getProposalInfo] #${proposalId} STEP1 getProposalInfoFromContracts FAILED:`, e?.shortMessage ?? e?.message ?? e);
 +            throw e;
 +        }
++        // A metadata failure (IPFS "Unable to resolve data for blob", "The
++        // specified blob is invalid", a malformed file) must never hide an open
++        // question: fall back to the copy the app bundles for that CID
++        // (config.fallbackMetadata). Content-addressed, so a bundled entry can
++        // only stand for the very file the chain points to. The log names the
++        // proposal and a constant code, nothing from the error or the CID.
 +        try {
 +            ipfsData = await this.getProposalMetadata(contractData[2][4]);
++            if (!ipfsData || typeof ipfsData.title !== "string" || !Array.isArray(ipfsData.acceptedOptions)) {
++                throw new Error("malformed metadata");
++            }
 +        } catch (e) {
-+            console.error(`[SDK][getProposalInfo] #${proposalId} STEP2 getProposalMetadata FAILED (cid=${contractData?.[2]?.[4]?.slice(0,20)}):`, e?.shortMessage ?? e?.message ?? e);
-+            throw e;
++            const bundled = this.config.fallbackMetadata?.[contractData?.[2]?.[4]];
++            if (!bundled) {
++                console.error(`[SDK][getProposalInfo] #${proposalId} METADATA_FETCH_FAILED no-bundled-copy`);
++                throw new Error(`[SDK] METADATA_FETCH_FAILED #${proposalId}`);
++            }
++            console.warn(`[SDK][getProposalInfo] #${proposalId} METADATA_FETCH_FAILED bundled-copy-used`);
++            ipfsData = bundled;
++        }
++        // BALLOT INTEGRITY (wave 4b, C3). A vote is an INDEX into
++        // `questions[q].variants`, so permuting that array silently inverts
++        // the meaning of every vote cast, and nothing downstream can notice:
++        // the proof is valid, the nullifier burns, and the Verify tab reads
++        // its labels back from the same source. The metadata is fetched from
++        // an IPFS gateway over TLS and used as it comes; nothing recomputes
++        // the multihash, so the gateway operator, or anyone who can present a
++        // certificate the device trusts (a managed fleet, a proxy), chooses
++        // what "Oui" means.
++        //
++        // The app ships a copy of the metadata for every question of its
++        // index, keyed BY CID, which is the hash of the content: an entry can
++        // only ever stand for the exact file the chain points to. So when a
++        // bundled copy exists, it decides the OPTION ORDER, and the fetched
++        // file may only supply display text. A fetched order that differs is
++        // not a reason to hide the question, it is a reason to ignore it, and
++        // it is logged under a constant code (no CID, no gateway body).
++        //
++        // For a CID with no bundled copy there is nothing to compare against,
++        // so the shape is bounded by the chain instead: `acceptedOptions` on
++        // the proposal config carries one bitmask per question, and a file
++        // that claims more questions, or more variants in a question, than the
++        // contract accepts is refused rather than shown.
++        //
++        // NOT a full fix, and the missing half is named in
++        // constants/bundled-proposal-metadata.ts: the signed proposal index
++        // carries no metadata CID, so a question published after this build
++        // has no trusted reference at all.
++        const bundledForCid = this.config.fallbackMetadata?.[contractData?.[2]?.[4]];
++        if (bundledForCid && ipfsData !== bundledForCid) {
++            const fetched = JSON.stringify(ipfsData.acceptedOptions ?? null);
++            if (fetched !== JSON.stringify(bundledForCid.acceptedOptions)) {
++                console.warn(`[SDK][getProposalInfo] #${proposalId} BALLOT_OPTIONS_MISMATCH bundled-order-used`);
++            }
++            ipfsData = {
++                ...ipfsData,
++                acceptedOptions: bundledForCid.acceptedOptions,
++                rankingBased: bundledForCid.rankingBased ?? false,
++            };
++        } else if (!bundledForCid) {
++            const onChainMasks = contractData?.[2]?.[3];
++            if (Array.isArray(onChainMasks) && onChainMasks.length > 0) {
++                const popcount = (mask) => {
++                    let n = BigInt(mask), c = 0;
++                    while (n > 0n) { c += Number(n & 1n); n >>= 1n; }
++                    return c;
++                };
++                const fits = ipfsData.acceptedOptions.length === onChainMasks.length
++                    && ipfsData.acceptedOptions.every((q, i) => Array.isArray(q?.variants)
++                        && q.variants.length > 0
++                        && q.variants.length <= popcount(onChainMasks[i]));
++                if (!fits) {
++                    console.error(`[SDK][getProposalInfo] #${proposalId} BALLOT_OPTIONS_REFUSED off-chain-shape`);
++                    throw new Error(`[SDK] BALLOT_OPTIONS_REFUSED #${proposalId}`);
++                }
++            }
 +        }
 +        try {
 +            proposalCriteria = await this.getProposalRules(proposalId, contractData[2][5][0]);
@@ -35,7 +161,65 @@ index 2719106..0f84920 100644
          const proposalInfo = {
              id: proposalId,
              proposalSmtAddress: contractData[0],
-@@ -73,8 +93,76 @@ export class FreedomTool {
+@@ -32,6 +126,11 @@ export class FreedomTool {
+             startTimestamp: contractData[2][0],
+             duration: contractData[2][1],
+             imageCID: ipfsData.imageCid ?? "",
++            // The CID the chain points at, carried so the app can re-impose
++            // the bundled option order after reading the proposal back from
++            // its own AsyncStorage cache, which is not authenticated either
++            // (utils/proposal-cache.ts, wave 4b C3 variant).
++            metadataCid: contractData[2][4],
+             sendVoteContractAddress: contractData[2][5][0],
+             title: ipfsData.title,
+             questions: ipfsData.acceptedOptions,
+@@ -49,7 +148,7 @@ export class FreedomTool {
+         const smtProof = await poseidonSmt.getProof(nullifier);
+         return smtProof[2];
+     }
+-    async verify(proposalInfo, passport, rarime) {
++    async verify(proposalInfo, passport, rarime, currentDate) {
+         let nowTimestamp = new Time().timestamp;
+         if (nowTimestamp < proposalInfo.startTimestamp) {
+             throw new Error("Voting has not started.");
+@@ -57,24 +156,105 @@ export class FreedomTool {
+         if (nowTimestamp > proposalInfo.startTimestamp + proposalInfo.duration) {
+             throw new Error("Voting has ended.");
+         }
+-        passport.verifyPassport(proposalInfo);
++        passport.verifyPassport(proposalInfo, currentDate);
+         if (await this.isAlreadyVoted(proposalInfo, rarime)) {
+             throw new Error("User has already voted");
+         }
+     }
+-    async submitProposal({ answers, proposalInfo: proposalInfo, rarime, passport, }) {
+-        await this.verify(proposalInfo, passport, rarime);
+-        const passportInfo = await rarime.getPassportInfo(passport);
+-        const queryProofParams = await this.buildQueryProofParams(answers, proposalInfo, passportInfo);
+-        const queryProof = await rarime.generateQueryProof(queryProofParams, passport);
+-        const txCallData = await this.buildProposalCallData(answers, proposalInfo, rarime, passport, queryProof, passportInfo);
+-        const txHash = await this.sendProposalRequest(txCallData, proposalInfo);
++    async submitProposal({ answers, proposalInfo: proposalInfo, rarime, passport, currentDate, }) {
++        // Everything this attempt votes with is fixed here, once: the proposal,
++        // the document, the answers, the SDK instance and one UTC date. The age
++        // pre-check, the proof's current_date and (through the proof's own
++        // public signal) the calldata all read that date, never a second clock
++        // read; a caller refreshing its proposal object mid-proof changes nothing.
++        const attempt = Object.freeze({
++            proposalInfo,
++            passport,
++            rarime,
++            answers: Object.freeze([...answers]),
++            currentDate: mrzDateOrUtcToday(currentDate),
++        });
++        await this.verify(attempt.proposalInfo, attempt.passport, attempt.rarime, attempt.currentDate);
++        const passportInfo = await attempt.rarime.getPassportInfo(attempt.passport);
++        const queryProofParams = await this.buildQueryProofParams(attempt.answers, attempt.proposalInfo, passportInfo, attempt.currentDate);
++        // The proof and its root, bound and frozen for this attempt.
++        const boundProof = await attempt.rarime.generateQueryProof(queryProofParams, attempt.passport);
++        const txCallData = await this.buildProposalCallData(attempt.answers, attempt.proposalInfo, attempt.rarime, attempt.passport, boundProof, passportInfo);
++        const txHash = await this.sendProposalRequest(txCallData, attempt.proposalInfo);
+         return txHash;
      }
      async getProposalRules(proposalId, sendVoteContractAddress) {
          const provider = new JsonRpcProvider(this.config.api.votingRpcUrl);
@@ -114,7 +298,52 @@ index 2719106..0f84920 100644
      }
      async getProposalInfoFromContracts(proposalId) {
          const provider = new JsonRpcProvider(this.config.api.votingRpcUrl);
-@@ -149,16 +237,31 @@ export class FreedomTool {
+@@ -112,7 +292,7 @@ export class FreedomTool {
+         const proposalsState = ProposalsState__factory.connect(this.config.contracts.proposalStateAddress, provider);
+         return proposalsState.getProposalEventId(proposalInfo.id);
+     }
+-    async buildQueryProofParams(answers, proposalInfo, passportInfo) {
++    async buildQueryProofParams(answers, proposalInfo, passportInfo, currentDate) {
+         const eventId = await this.getEventId(proposalInfo);
+         const eventData = this.getEventData(answers);
+         let timestampUpperbound = proposalInfo.criteria.timestampUpperbound - ROOT_VALIDITY;
+@@ -134,10 +314,34 @@ export class FreedomTool {
+             expirationDateLowerbound: proposalInfo.criteria.expirationDateLowerbound.toString(),
+             expirationDateUpperbound: MRZ_ZERO_DATE.toString(),
+             citizenshipMask: "0",
++            // Read by Rarime.generateQueryProof for current_date; absent means
++            // "today in UTC" there.
++            ...(currentDate !== undefined ? { currentDate } : {}),
+         };
+         return queryProofParams;
+     }
+-    async buildProposalCallData(answers, proposalInfo, rarime, passport, queryProof, passportInfo) {
++    async buildProposalCallData(answers, proposalInfo, rarime, passport, boundProof, passportInfo) {
++        // The proof and the root it was generated against arrive together
++        // (Rarime.generateQueryProof). No root, no vote: nothing here falls back
++        // to a fresh SMT read or to state kept on the Rarime instance.
++        //
++        // Why the root matters: the contract rebuilds the public signals from
++        // the calldata root (AQueryProofExecutor -> withIdStateRoot) and verifies
++        // the proof against them. 2.0.0 read the SMT a second time here, 7-86 s
++        // after the proof, so any registration mined in between made the two
++        // disagree and the vote reverted (the relayer's 400 "failed to estimate
++        // gas", six refused votes on 2026-09-18). 2.0.1 kept the proof's root on
++        // the instance, a mutable field shared by every proof made on it, with
++        // a fallback to the fresh read. Both are gone: one request less, and the
++        // association cannot drift. Needs Rarimo validation.
++        const queryProof = boundProof?.proof;
++        const registrationRoot = boundProof?.idStateRoot;
++        if (!queryProof || !Array.isArray(queryProof.pub_signals) || !queryProof.proof) {
++            throw new Error("[SDK] no query proof for the vote");
++        }
++        if (typeof registrationRoot !== "string" || !/^0x[0-9a-fA-F]{1,64}$/.test(registrationRoot)) {
++            throw new Error("[SDK] no registration root bound to the proof");
++        }
+         let identityCreationTimestamp = 0n;
+         if (passportInfo[1][1] > proposalInfo.criteria.timestampUpperbound) {
+             identityCreationTimestamp = UINT64_MAX - 1n;
+@@ -149,16 +353,46 @@ export class FreedomTool {
              // votes mask
              answers.map((v) => 1 << Number(v)),
              // User payload: (nullifier, citizenship, identity_creation_timestamp)
@@ -131,41 +360,142 @@ index 2719106..0f84920 100644
                  identityCreationTimestamp,
              ],
          ]);
-         const smtProof = await rarime.getSMTProof(passport);
+-        const smtProof = await rarime.getSMTProof(passport);
 -        const txCallData = idCardVoting.contractInterface.encodeFunctionData("executeTD1Noir", [
+-            smtProof.root,
+-            "0x" + queryProof.pub_signals[14],
 +        // current_date passthrough: TD1 has 10 query outputs + event_id + event_data +
 +        // id_state_root + selector → current_date at index 14. TD3 has 9 query outputs
-+        // → current_date at index 13.
++        // → current_date at index 13. Taken from the proof itself, never from a
++        // new clock read: a proof made at 23:58 UTC and sent at 00:01 keeps its
++        // own date.
 +        const isTD3 = passport.dataGroup1.length === 93;
 +        const currentDateIdx = isTD3 ? 13 : 14;
++        // Consistency check against the proof's own id_state_root public signal:
++        // index 12 for TD1, 11 for TD3 - the slot PublicSignalsTD1Builder writes
++        // on chain. A warning only, guarded, because a diagnostic must never be
++        // the thing that breaks a vote. No root value in the line.
++        const rootIdx = isTD3 ? 11 : 12;
++        const proofRootSignal = queryProof.pub_signals[rootIdx];
++        if (proofRootSignal) {
++            try {
++                if (BigInt("0x" + proofRootSignal) !== BigInt(registrationRoot)) {
++                    console.warn('[SDK][vote] registration root differs from the proof public signal');
++                }
++            }
++            catch (e) { }
++        }
 +        // TD1 uses executeTD1Noir on IDCardVoting; TD3 uses executeNoir on
 +        // BioPassportVoting (sendVoteContractAddress determines which contract).
 +        // Both have the same 4-arg signature.
 +        const fnName = isTD3 ? "executeNoir" : "executeTD1Noir";
 +        const txCallData = idCardVoting.contractInterface.encodeFunctionData(fnName, [
-             smtProof.root,
--            "0x" + queryProof.pub_signals[14],
++            registrationRoot,
 +            "0x" + queryProof.pub_signals[currentDateIdx],
              userDataEncoded,
              "0x" + queryProof.proof,
          ]);
-@@ -182,7 +285,9 @@ export class FreedomTool {
-             body: JSON.stringify(sendVoteRequest),
+@@ -173,19 +407,75 @@ export class FreedomTool {
+                 },
+             },
+         };
+-        const sendVoteResponse = await fetch(this.config.api.votingRelayerUrl +
+-            "/integrations/proof-verification-relayer/v3/vote", {
+-            method: "POST",
+-            headers: {
+-                "Content-Type": "application/json",
+-            },
+-            body: JSON.stringify(sendVoteRequest),
++        // From here on the vote may have left the phone. Every failure below is
++        // tagged votePostSent so the app treats a lost answer as "sent, outcome
++        // unknown" (re-read the status, never re-send blindly), not as "not
++        // recorded". A relayer that answered with an HTTP status also carries it.
++        const postSent = (message, status) => {
++            const err = new Error(message);
++            err.votePostSent = true;
++            err.code = "VOTE_POST_SENT";
++            if (status !== undefined)
++                err.status = status;
++            return err;
++        };
++        // Bounded (dossier 2.0.2, 3 e; plan D10): one report
++        // waited minutes on this POST. The bound covers the request AND the
++        // body read. A timeout is "sent, outcome unknown" like any other lost
++        // answer (R4): the app re-reads the status once and never re-sends.
++        const controller = new AbortController();
++        let timer;
++        const deadline = new Promise((_, reject) => {
++            timer = setTimeout(() => {
++                controller.abort();
++                // votePostBoundFired, not just votePostSent: asking the chain
++                // once at the instant a bound fires is asking at the worst
++                // moment, because the bound firing says the relayer is still
++                // working. The app re-reads over a bounded window instead
++                // (REG-11, utils/vote-attempt.ts).
++                reject(Object.assign(postSent(`[SDK] vote POST without answer within ${VOTE_POST_TIMEOUT_MS / 1000} s`), { votePostBoundFired: true }));
++            }, VOTE_POST_TIMEOUT_MS);
          });
-         if (!sendVoteResponse.ok) {
+-        if (!sendVoteResponse.ok) {
 -            throw new Error(`HTTP error ${sendVoteResponse.status}`);
-+            const errBody = await sendVoteResponse.text().catch(() => '(unreadable)');
-+            console.error(`[SDK] sendProposalRequest failed: ${sendVoteResponse.status} ${sendVoteResponse.statusText}\nURL: ${this.config.api.votingRelayerUrl}/integrations/proof-verification-relayer/v3/vote\nRequest: tx_data len=${txCallData.length}, destination=${proposalInfo.sendVoteContractAddress}\nResponse: ${errBody}`);
-+            throw new Error(`HTTP error ${sendVoteResponse.status}: ${errBody}`);
++        const exchange = async () => {
++            let sendVoteResponse;
++            try {
++                sendVoteResponse = await fetch(this.config.api.votingRelayerUrl +
++                    "/integrations/proof-verification-relayer/v3/vote", {
++                    method: "POST",
++                    headers: {
++                        "Content-Type": "application/json",
++                    },
++                    body: JSON.stringify(sendVoteRequest),
++                    signal: controller.signal,
++                });
++            }
++            catch (e) {
++                throw postSent(`[SDK] vote POST without answer: ${e?.message ?? e}`);
++            }
++            if (!sendVoteResponse.ok) {
++                const errBody = await sendVoteResponse.text().catch(() => '(unreadable)');
++                console.error(`[SDK] sendProposalRequest failed: ${sendVoteResponse.status} ${sendVoteResponse.statusText}\nURL: ${this.config.api.votingRelayerUrl}/integrations/proof-verification-relayer/v3/vote\nRequest: tx_data len=${txCallData.length}, destination=${proposalInfo.sendVoteContractAddress}\nResponse: ${errBody}`);
++                throw postSent(`HTTP error ${sendVoteResponse.status}: ${errBody}`, sendVoteResponse.status);
++            }
++            let sendVoteResponseParsed;
++            try {
++                sendVoteResponseParsed = await sendVoteResponse.json();
++            }
++            catch (e) {
++                throw postSent(`[SDK] vote accepted but its answer was unreadable: ${e?.message ?? e}`);
++            }
++            const txId = sendVoteResponseParsed?.data?.id;
++            if (!txId) {
++                throw postSent("[SDK] vote accepted without a transaction id");
++            }
++            return txId;
++        };
++        try {
++            return await Promise.race([exchange(), deadline]);
++        }
++        finally {
++            clearTimeout(timer);
          }
-         const sendVoteResponseParsed = await sendVoteResponse.json();
-         return sendVoteResponseParsed.data.id;
+-        const sendVoteResponseParsed = await sendVoteResponse.json();
+-        return sendVoteResponseParsed.data.id;
+     }
+ }
+ //# sourceMappingURL=Freedomtool.js.map
+\ No newline at end of file
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/Rarime.d.ts b/node_modules/@rarimo/rarime-rn-sdk/build/Rarime.d.ts
-index 9655e7b..6b7f388 100644
+index 9655e7b..8fa7fbd 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/Rarime.d.ts
 +++ b/node_modules/@rarimo/rarime-rn-sdk/build/Rarime.d.ts
-@@ -22,6 +22,8 @@ export interface RarimeConfiguration {
+@@ -20,8 +20,15 @@ export interface RarimeConfiguration {
+     apiConfiguration: RarimeAPIConfiguration;
+     userConfiguration: RarimeUserConfiguration;
  }
++/** A query proof and the registration root it was generated against. */
++export interface BoundQueryProof {
++    readonly proof: NoirZKProof;
++    readonly idStateRoot: string;
++}
  export declare class Rarime {
      private config;
 +    static registerBundledCircuit(name: string, jsonObjectOrString: object | string): void;
@@ -173,14 +503,34 @@ index 9655e7b..6b7f388 100644
      constructor(config: RarimeConfiguration);
      getPassportInfo(passport: RarimePassport): Promise<[
          StateKeeper.PassportInfoStructOutput,
+@@ -30,7 +37,8 @@ export declare class Rarime {
+     getDocumentStatus(passport: RarimePassport): Promise<DocumentStatus>;
+     registerIdentity(passport: RarimePassport): Promise<String>;
+     getSMTProof(passport: RarimePassport): Promise<SparseMerkleTree.ProofStruct>;
+-    generateQueryProof(queryProofParams: QueryProofParams, passport: RarimePassport): Promise<NoirZKProof>;
++    /** The proof and the registration root it commits to, bound together. */
++    generateQueryProof(queryProofParams: QueryProofParams, passport: RarimePassport): Promise<BoundQueryProof>;
+     getEventNullifier(eventId: bigint): string;
+     private buildLiteRegisterCalldata;
+     private generateLiteRegisterProof;
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/Rarime.js b/node_modules/@rarimo/rarime-rn-sdk/build/Rarime.js
-index fd0ba76..23bf040 100644
+index fd0ba76..3846cf4 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/Rarime.js
 +++ b/node_modules/@rarimo/rarime-rn-sdk/build/Rarime.js
-@@ -11,8 +11,26 @@ import { toPaddedHex32, wrapPem } from "./utils";
+@@ -11,8 +11,36 @@ import { toPaddedHex32, wrapPem } from "./utils";
  import { Poseidon } from "@iden3/js-crypto";
  import { Time } from "@distributedlab/tools";
  const ZERO_BYTES = new Uint8Array(64);
++/** Today in UTC as YYMMDD, or the attempt's own date when one is given. */
++export function mrzDateOrUtcToday(currentDate) {
++    if (currentDate === undefined || currentDate === null) {
++        return new Time().utc().format("YYMMDD");
++    }
++    if (!/^\d{6}$/.test(String(currentDate))) {
++        throw new Error("[SDK] invalid current date for the proof");
++    }
++    return String(currentDate);
++}
 +// Registry of pre-bundled circuit bytecode JSON strings, keyed by circuit name.
 +// Populated by the host app at startup via Rarime.registerBundledCircuit() so the
 +// SDK can use circuits that aren't published on Rarimo's GCS bucket — currently
@@ -204,7 +554,7 @@ index fd0ba76..23bf040 100644
      constructor(config) {
          if (config.userConfiguration.userPrivateKey.startsWith("0x")) {
              config.userConfiguration.userPrivateKey =
-@@ -41,40 +59,105 @@ export class Rarime {
+@@ -41,95 +69,148 @@ export class Rarime {
          if (activeIdentity === ZERO_BYTES_STRING) {
              return DocumentStatus.NotRegistered;
          }
@@ -327,11 +677,16 @@ index fd0ba76..23bf040 100644
          const profileKey = "0x" +
              RarimeUtils.getProfileKey(this.config.userConfiguration.userPrivateKey);
          const passportInfo = await this.getPassportInfo(passport);
-@@ -82,50 +165,25 @@ export class Rarime {
+         if (profileKey !== passportInfo[0].activeIdentity) {
              throw new Error(`profile key mismatch. profileKey = ${profileKey}, passportInfo.activeIdentity = ${passportInfo[0].activeIdentity}`);
          }
++        // Read once. The root committed to the circuit as id_state_root travels
++        // WITH the proof (the return value below), never through a field of this
++        // instance: a mutable "last root" was shared by every proof generated on
++        // the instance, and the calldata must carry exactly this proof's root.
          const smtProof = await this.getSMTProof(passport);
 -        const isAndroid = Platform.OS === "android";
++        const idStateRoot = smtProof.root;
          const inputs = {
 -            event_id: isAndroid
 -                ? toPaddedHex32(queryProofParams.eventId)
@@ -343,11 +698,7 @@ index fd0ba76..23bf040 100644
 -            selector: isAndroid
 -                ? toPaddedHex32(queryProofParams.selector)
 -                : queryProofParams.selector, //from input
-+            event_id: toPaddedHex32(queryProofParams.eventId),
-+            event_data: toPaddedHex32(queryProofParams.eventData),
-+            id_state_root: smtProof.root,
-+            selector: toPaddedHex32(queryProofParams.selector),
-             current_date: hexlify(toUtf8Bytes(new Time().format("YYMMDD"))),
+-            current_date: hexlify(toUtf8Bytes(new Time().format("YYMMDD"))),
 -            timestamp_lowerbound: isAndroid
 -                ? toPaddedHex32(queryProofParams.timestampLowerbound)
 -                : queryProofParams.timestampLowerbound, //from input
@@ -375,6 +726,17 @@ index fd0ba76..23bf040 100644
 -            citizenship_mask: isAndroid
 -                ? toPaddedHex32(queryProofParams.citizenshipMask)
 -                : queryProofParams.citizenshipMask, //from input
++            event_id: toPaddedHex32(queryProofParams.eventId),
++            event_data: toPaddedHex32(queryProofParams.eventData),
++            id_state_root: idStateRoot,
++            selector: toPaddedHex32(queryProofParams.selector),
++            // UTC, not the phone's local date: the contract turns current_date
++            // into midnight UTC of that day and requires it within 24 h of the
++            // block time (PublicSignalsTD1Builder.validateDate), so a local date
++            // behind UTC (Antilles after 20:00, Polynesia after 14:00) reverted.
++            // One date per attempt: the caller may pass the one it already used
++            // for its own pre-checks (FreedomTool.submitProposal does).
++            current_date: hexlify(toUtf8Bytes(mrzDateOrUtcToday(queryProofParams.currentDate))),
 +            timestamp_lowerbound: toPaddedHex32(queryProofParams.timestampLowerbound),
 +            timestamp_upperbound: toPaddedHex32(queryProofParams.timestampUpperbound),
 +            identity_count_lowerbound: toPaddedHex32(queryProofParams.identityCountLowerbound),
@@ -393,7 +755,14 @@ index fd0ba76..23bf040 100644
              timestamp: toPaddedHex32(passportInfo[1].issueTimestamp),
              identity_counter: toPaddedHex32(passportInfo[0].identityReissueCounter),
          };
-@@ -161,15 +219,39 @@ export class Rarime {
+-        return circuit.prove(JSON.stringify(inputs), byteCode);
++        const proof = await circuit.prove(JSON.stringify(inputs), byteCode);
++        // Frozen: the pair is what FreedomTool.buildProposalCallData consumes.
++        return Object.freeze({ proof, idStateRoot });
+     }
+     getEventNullifier(eventId) {
+         const privateKeyPoseidonHash = Poseidon.hash([
+@@ -161,15 +242,39 @@ export class Rarime {
          return txCallData;
      }
      async generateLiteRegisterProof(hashLength, passport) {
@@ -425,7 +794,7 @@ index fd0ba76..23bf040 100644
              sk_identity: "0x" + this.config.userConfiguration.userPrivateKey,
          };
 -        return circuit.prove(JSON.stringify(inputs), byteCode);
-+        console.log(`[SDK][REG][PROOF] dg1 first16=[${Array.from(passport.dataGroup1.slice(0, 16)).join(',')}] sk_len=${this.config.userConfiguration.userPrivateKey.length}`);
++        console.log(`[SDK][REG][PROOF] dg1_len=${passport.dataGroup1.length} sk_len=${this.config.userConfiguration.userPrivateKey.length}`);
 +        console.log('[SDK][REG][PROOF] calling circuit.prove()…');
 +        try {
 +            const result = await circuit.prove(JSON.stringify(inputs), byteCode);
@@ -438,7 +807,7 @@ index fd0ba76..23bf040 100644
      }
      getSMTProofIndex(passport) {
          const passportKey = passport.getPassportKey();
-@@ -187,7 +269,11 @@ export class Rarime {
+@@ -187,7 +292,11 @@ export class Rarime {
          const verifySodRequest = {
              data: {
                  id: "",
@@ -451,7 +820,7 @@ index fd0ba76..23bf040 100644
                  attributes: {
                      document_sod: {
                          hash_algorithm: HashAlgorithm.fromOID(passport.extractDGHashAlgo()).toString(),
-@@ -210,8 +296,13 @@ export class Rarime {
+@@ -210,8 +319,13 @@ export class Rarime {
                  },
              },
          };
@@ -467,7 +836,7 @@ index fd0ba76..23bf040 100644
              method: "POST",
              headers: {
                  "Content-Type": "application/json",
-@@ -219,7 +310,9 @@ export class Rarime {
+@@ -219,7 +333,9 @@ export class Rarime {
              body: JSON.stringify(verifySodRequest),
          });
          if (!verifySodResponse.ok) {
@@ -478,7 +847,7 @@ index fd0ba76..23bf040 100644
          }
          return verifySodResponse;
      }
-@@ -231,8 +324,10 @@ export class Rarime {
+@@ -231,8 +347,10 @@ export class Rarime {
                  destination: this.config.contractsConfiguration.registerSimpleContractAddress,
              },
          };
@@ -491,7 +860,7 @@ index fd0ba76..23bf040 100644
              method: "POST",
              headers: {
                  "Content-Type": "application/json",
-@@ -240,8 +335,9 @@ export class Rarime {
+@@ -240,8 +358,9 @@ export class Rarime {
              body: JSON.stringify(lite_register_request),
          });
          if (!liteRegisterResponse.ok) {
@@ -504,22 +873,24 @@ index fd0ba76..23bf040 100644
          return liteRegisterResponse;
      }
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/RarimePassport.d.ts b/node_modules/@rarimo/rarime-rn-sdk/build/RarimePassport.d.ts
-index e4b2f67..57f39d9 100644
+index e4b2f67..3aeef2d 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/RarimePassport.d.ts
 +++ b/node_modules/@rarimo/rarime-rn-sdk/build/RarimePassport.d.ts
-@@ -53,6 +53,10 @@ export declare class RarimePassport {
+@@ -53,7 +53,11 @@ export declare class RarimePassport {
      extractSignature(): Uint8Array;
      getMRZData(): MRZData;
      getCertificate(): CertificateSet;
+-    verifyPassport(proposalInfo: ProposalInfo): void;
 +    extractCircuitSuite(): {
 +        suite: import("./helpers/CircuitSuite").RegisterIdentityCircuitType;
 +        name: string;
 +    };
-     verifyPassport(proposalInfo: ProposalInfo): void;
++    verifyPassport(proposalInfo: ProposalInfo, currentDate?: string): void;
      private extractEcdsaPassportKey;
      private extractRsaPassportKey;
+     private parseDg15Pubkey;
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/RarimePassport.js b/node_modules/@rarimo/rarime-rn-sdk/build/RarimePassport.js
-index c63669b..76e3085 100644
+index c63669b..c2d37b0 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/RarimePassport.js
 +++ b/node_modules/@rarimo/rarime-rn-sdk/build/RarimePassport.js
 @@ -5,6 +5,9 @@ import { HashAlgorithm } from "./helpers/HashAlgorithm";
@@ -585,10 +956,11 @@ index c63669b..76e3085 100644
      }
      getCertificate() {
          const buffer = Buffer.from(this.sod);
-@@ -131,6 +129,35 @@ export class RarimePassport {
+@@ -131,7 +129,36 @@ export class RarimePassport {
          const certificates = sod.certificates;
          return certificates;
      }
+-    verifyPassport(proposalInfo) {
 +    // Resolve this passport's SOD into a Rarimo registerIdentity_<suite> name.
 +    // Throws with a structured reason if the passport's signature suite isn't
 +    // covered by SUPPORTED_SIGNATURE_TYPES (Rarimo hasn't published a heavy
@@ -618,9 +990,39 @@ index c63669b..76e3085 100644
 +        }
 +        return { suite: result.suite, name: buildCircuitName(result.suite) };
 +    }
-     verifyPassport(proposalInfo) {
++    verifyPassport(proposalInfo, currentDate) {
          const mrz = this.getMRZData();
          if (proposalInfo.criteria.citizenshipWhitelist.length &&
+             !proposalInfo.criteria.citizenshipWhitelist.includes(BigInt("0x" + Buffer.from(mrz.issuingCountry).toString("hex")))) {
+@@ -141,12 +168,26 @@ export class RarimePassport {
+             proposalInfo.criteria.sex !== BigInt(mrz.sex)) {
+             throw new Error(`Sex mismatch, expected ${proposalInfo.criteria.sex}, received ${BigInt(mrz.sex)}`);
+         }
++        // Birth-date bounds as the query circuit applies them
++        // (dateComparisonEncodedNormalized.circom): the two-digit year reads
++        // as 20xx when the date is before today's YYMMDD and as 19xx
++        // otherwise, and both comparisons are strict. The packed bound used
++        // to be compared with the decimal MRZ number, which refused everyone
++        // as soon as a lower bound was set and never enforced the upper one.
++        const toMrz = (encoded) => Buffer.from(encoded.toString(16).padStart(12, "0"), "hex").toString("ascii");
++        // Today in UTC, as the proof's current_date is built (Rarime.js), or the
++        // attempt's own date: the century rule must read the same day the proof
++        // and the contract will.
++        const now = new Date();
++        const current = Number(currentDate ?? `${String(now.getUTCFullYear() % 100).padStart(2, "0")}${String(now.getUTCMonth() + 1).padStart(2, "0")}${String(now.getUTCDate()).padStart(2, "0")}`);
++        const normalized = (yymmdd) => { const raw = Number(yymmdd); return raw + (raw < current ? 1000000 : 0); };
++        const birth = normalized(mrz.birthDate);
+         if (proposalInfo.criteria.birthDateLowerbound !== MRZ_ZERO_DATE &&
+-            proposalInfo.criteria.birthDateLowerbound > BigInt(mrz.birthDate)) {
++            !(normalized(toMrz(proposalInfo.criteria.birthDateLowerbound)) < birth)) {
+             throw new Error("Birth date is lower than lowerbound");
+         }
+         if (proposalInfo.criteria.birthDateUpperbound !== MRZ_ZERO_DATE &&
+-            proposalInfo.criteria.birthDateUpperbound < BigInt(mrz.birthDate)) {
++            !(birth < normalized(toMrz(proposalInfo.criteria.birthDateUpperbound)))) {
+             throw new Error("Birth date is higher than upperbound");
+         }
+         if (proposalInfo.criteria.expirationDateLowerbound !== MRZ_ZERO_DATE &&
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/RnNoirModule.js b/node_modules/@rarimo/rarime-rn-sdk/build/RnNoirModule.js
 index 741f34f..ac0506a 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/RnNoirModule.js
@@ -1828,14 +2230,15 @@ index 0000000..c405d02
 +        fail();
 +}
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/index.d.ts b/node_modules/@rarimo/rarime-rn-sdk/build/index.d.ts
-index c807e64..ee729fc 100644
+index c807e64..9c2f78f 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/build/index.d.ts
 +++ b/node_modules/@rarimo/rarime-rn-sdk/build/index.d.ts
-@@ -3,4 +3,5 @@ export * from "./RarimeUtils";
+@@ -3,4 +3,6 @@ export * from "./RarimeUtils";
  export * from "./RarimePassport";
  export * from "./Freedomtool";
  export { QueryProofParams } from "./types";
 +export { NoirCircuitParams, NoirZKProof } from "./RnNoirModule";
++export type { ProposalInfo, ProposalCriteria, ProposalQuestion } from "./types/proposal";
  //# sourceMappingURL=index.d.ts.map
 \ No newline at end of file
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/index.js b/node_modules/@rarimo/rarime-rn-sdk/build/index.js
@@ -1852,6 +2255,21 @@ index 47888a8..36df7b6 100644
 +export { NoirCircuitParams } from "./RnNoirModule";
  //# sourceMappingURL=index.js.map
 \ No newline at end of file
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/build/types/proposal.d.ts b/node_modules/@rarimo/rarime-rn-sdk/build/types/proposal.d.ts
+index c7344c4..d4fe949 100644
+--- a/node_modules/@rarimo/rarime-rn-sdk/build/types/proposal.d.ts
++++ b/node_modules/@rarimo/rarime-rn-sdk/build/types/proposal.d.ts
+@@ -20,6 +20,10 @@ export interface ProposalInfo {
+     startTimestamp: bigint;
+     duration: bigint;
+     imageCID: string;
++    /** The IPFS CID the chain points at for this proposal's metadata. Carried
++     * so the app can re-impose the bundled option order after an
++     * unauthenticated cache read (wave 4b, C3). */
++    metadataCid?: string;
+     sendVoteContractAddress: string;
+     title: string;
+     description?: string;
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/ios/RnNoirModule.swift b/node_modules/@rarimo/rarime-rn-sdk/ios/RnNoirModule.swift
 index dea6423..00490d6 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/ios/RnNoirModule.swift
@@ -1877,11 +2295,172 @@ index dea6423..00490d6 100644
          throw error
        }
      }
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/ios/Swoir/SwoirCore.swift b/node_modules/@rarimo/rarime-rn-sdk/ios/Swoir/SwoirCore.swift
+index a5a769e..9f54394 100644
+--- a/node_modules/@rarimo/rarime-rn-sdk/ios/Swoir/SwoirCore.swift
++++ b/node_modules/@rarimo/rarime-rn-sdk/ios/Swoir/SwoirCore.swift
+@@ -33,3 +33,34 @@ public enum SwoirCore {
+       static func execute(bytecode: Data, witnessMap: [String]) throws -> [String]
+   }
+ }
++
++// Patched (patches/@rarimo+rarime-rn-sdk+0.3.1.patch). A bare Swift enum has
++// no localizedDescription, so every one of the cases above reached JS as
++// "The operation couldn't be completed. (RnNoir.SwoirCore.SwoirBackendError
++// error 0.)" — the ordinal of the case and nothing else. The String each case
++// carries is the only thing that says WHICH constraint the circuit failed, and
++// it was being thrown away at the bridge.
++//
++// That cost a night: on 2026-09-09 two circuits failed on two phones and the
++// error reports could say only "error 0", which is `errorProving`. Conforming
++// to LocalizedError makes the payload the localizedDescription, so it survives
++// into the report and names the assert. Android already behaves this way — a
++// JVM exception keeps its message.
++extension SwoirCore.SwoirBackendError: LocalizedError {
++    public var errorDescription: String? {
++        switch self {
++        case .errorProving(let detail): return "proving failed: \(detail)"
++        case .errorVerifying(let detail): return "verifying failed: \(detail)"
++        case .errorExecuting(let detail): return "witness solving failed: \(detail)"
++        case .networkError(let detail): return "network error: \(detail)"
++        case .memoryLimitExceeded: return "memory limit exceeded"
++        case .invalidBytecode: return "invalid circuit bytecode"
++        case .emptyBytecode: return "empty circuit bytecode"
++        case .emptyWitnessMap: return "empty witness map"
++        case .emptyProofData: return "empty proof data"
++        case .emptyVerificationKey: return "empty verification key"
++        case .emptyProofType: return "empty proof type"
++        case .errorSettingUpSRS: return "could not set up the SRS"
++        }
++    }
++}
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/Freedomtool.ts b/node_modules/@rarimo/rarime-rn-sdk/src/Freedomtool.ts
+index e7a8d48..8e8f7ba 100644
+--- a/node_modules/@rarimo/rarime-rn-sdk/src/Freedomtool.ts
++++ b/node_modules/@rarimo/rarime-rn-sdk/src/Freedomtool.ts
+@@ -27,6 +27,8 @@ const UINT32_MAX = 2n ** 32n - 1n;
+ const UINT64_MAX = 2n ** 64n - 1n;
+ 
+ export const MRZ_ZERO_DATE = 52983525027888n; // "000000"
++/** Bound on the vote POST and its body read (dossier 2.0.2, 3 e). */
++export const VOTE_POST_TIMEOUT_MS = 90_000;
+ export interface FreedomToolAPIConfiguration {
+   ipfsUrl: string;
+   votingRelayerUrl: string;
+@@ -367,24 +369,68 @@ export class FreedomTool {
+       },
+     };
+ 
+-    const sendVoteResponse = await fetch(
+-      this.config.api.votingRelayerUrl +
+-        "/integrations/proof-verification-relayer/v3/vote",
+-      {
+-        method: "POST",
+-        headers: {
+-          "Content-Type": "application/json",
+-        },
+-        body: JSON.stringify(sendVoteRequest),
++    // From here on the vote may have left the phone. Every failure below is
++    // tagged votePostSent so the app treats a lost answer as "sent, outcome
++    // unknown" (re-read the status, never re-send blindly), not as "not
++    // recorded". A relayer that answered with an HTTP status also carries it.
++    const postSent = (message: string, status?: number) =>
++      Object.assign(new Error(message), {
++        votePostSent: true,
++        code: "VOTE_POST_SENT",
++        ...(status !== undefined ? { status } : {}),
++      });
++
++    // Bounded (dossier 2.0.2, 3 e): the request AND the body read. A timeout
++    // is "sent, outcome unknown" like any other lost answer (R4).
++    const controller = new AbortController();
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    const deadline = new Promise<never>((_, reject) => {
++      timer = setTimeout(() => {
++        controller.abort();
++        reject(postSent(`[SDK] vote POST without answer within ${VOTE_POST_TIMEOUT_MS / 1000} s`));
++      }, VOTE_POST_TIMEOUT_MS);
++    });
++    const exchange = async (): Promise<string> => {
++      let sendVoteResponse: Response;
++      try {
++        sendVoteResponse = await fetch(
++          this.config.api.votingRelayerUrl +
++            "/integrations/proof-verification-relayer/v3/vote",
++          {
++            method: "POST",
++            headers: {
++              "Content-Type": "application/json",
++            },
++            body: JSON.stringify(sendVoteRequest),
++            signal: controller.signal,
++          }
++        );
++      } catch (e: any) {
++        throw postSent(`[SDK] vote POST without answer: ${e?.message ?? e}`);
+       }
+-    );
+ 
+-    if (!sendVoteResponse.ok) {
+-      throw new Error(`HTTP error ${sendVoteResponse.status}`);
+-    }
++      if (!sendVoteResponse.ok) {
++        const errBody = await sendVoteResponse.text().catch(() => "(unreadable)");
++        throw postSent(`HTTP error ${sendVoteResponse.status}: ${errBody}`, sendVoteResponse.status);
++      }
+ 
+-    const sendVoteResponseParsed = await sendVoteResponse.json();
++      let sendVoteResponseParsed: any;
++      try {
++        sendVoteResponseParsed = await sendVoteResponse.json();
++      } catch (e: any) {
++        throw postSent(`[SDK] vote accepted but its answer was unreadable: ${e?.message ?? e}`);
++      }
++      const txId = sendVoteResponseParsed?.data?.id;
++      if (!txId) {
++        throw postSent("[SDK] vote accepted without a transaction id");
++      }
++      return txId;
++    };
+ 
+-    return sendVoteResponseParsed.data.id;
++    try {
++      return await Promise.race([exchange(), deadline]);
++    } finally {
++      clearTimeout(timer);
++    }
+   }
+ }
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/Rarime.ts b/node_modules/@rarimo/rarime-rn-sdk/src/Rarime.ts
-index 02b4873..cfd61da 100644
+index 02b4873..3ac21fb 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/src/Rarime.ts
 +++ b/node_modules/@rarimo/rarime-rn-sdk/src/Rarime.ts
-@@ -95,7 +95,10 @@ export class Rarime {
+@@ -20,6 +20,24 @@ import { Time } from "@distributedlab/tools";
+ 
+ const ZERO_BYTES = new Uint8Array(64);
+ 
++/** Today in UTC as YYMMDD, or the attempt's own date when one is given. */
++export function mrzDateOrUtcToday(currentDate?: string | null): string {
++  if (currentDate === undefined || currentDate === null) {
++    return new Time().utc().format("YYMMDD");
++  }
++  if (!/^\d{6}$/.test(String(currentDate))) {
++    throw new Error("[SDK] invalid current date for the proof");
++  }
++  return String(currentDate);
++}
++
++/** A query proof and the registration root it was generated against. The
++ * vote calldata must carry exactly this root; it is never re-read. */
++export interface BoundQueryProof {
++  readonly proof: NoirZKProof;
++  readonly idStateRoot: string;
++}
++
+ export interface RarimeUserConfiguration {
+   userPrivateKey: string;
+ }
+@@ -95,7 +113,10 @@ export class Rarime {
        return DocumentStatus.NotRegistered;
      }
  
@@ -1893,7 +2472,7 @@ index 02b4873..cfd61da 100644
        return DocumentStatus.RegisteredWithThisPk;
      }
  
-@@ -103,16 +106,11 @@ export class Rarime {
+@@ -103,16 +124,11 @@ export class Rarime {
    }
  
    public async registerIdentity(passport: RarimePassport): Promise<String> {
@@ -1915,9 +2494,22 @@ index 02b4873..cfd61da 100644
      const hashAlgoOID = passport.extractDGHashAlgo();
  
      const hashAlgo = HashAlgorithm.fromOID(hashAlgoOID);
-@@ -181,55 +179,30 @@ export class Rarime {
+@@ -160,7 +176,7 @@ export class Rarime {
+   public async generateQueryProof(
+     queryProofParams: QueryProofParams,
+     passport: RarimePassport
+-  ): Promise<NoirZKProof> {
++  ): Promise<BoundQueryProof> {
+     const circuit = NoirCircuitParams.fromName("query_identity");
  
+     await NoirCircuitParams.downloadTrustedSetup();
+@@ -179,62 +195,49 @@ export class Rarime {
+       );
+     }
+ 
++    // Read once; the root travels with the proof (see the build copy).
      const smtProof = await this.getSMTProof(passport);
++    const idStateRoot = smtProof.root as string;
  
 -    const isAndroid = Platform.OS === "android";
      const inputs = {
@@ -1931,11 +2523,7 @@ index 02b4873..cfd61da 100644
 -      selector: isAndroid
 -        ? toPaddedHex32(queryProofParams.selector)
 -        : queryProofParams.selector, //from input
-+      event_id: toPaddedHex32(queryProofParams.eventId),
-+      event_data: toPaddedHex32(queryProofParams.eventData),
-+      id_state_root: smtProof.root,
-+      selector: toPaddedHex32(queryProofParams.selector),
-       current_date: hexlify(toUtf8Bytes(new Time().format("YYMMDD"))),
+-      current_date: hexlify(toUtf8Bytes(new Time().format("YYMMDD"))),
 -      timestamp_lowerbound: isAndroid
 -        ? toPaddedHex32(queryProofParams.timestampLowerbound)
 -        : queryProofParams.timestampLowerbound, //from input
@@ -1963,6 +2551,20 @@ index 02b4873..cfd61da 100644
 -      citizenship_mask: isAndroid
 -        ? toPaddedHex32(queryProofParams.citizenshipMask)
 -        : queryProofParams.citizenshipMask, //from input
++      event_id: toPaddedHex32(queryProofParams.eventId),
++      event_data: toPaddedHex32(queryProofParams.eventData),
++      id_state_root: idStateRoot,
++      selector: toPaddedHex32(queryProofParams.selector),
++      // UTC, not the phone's local date: the contract reads current_date as
++      // midnight UTC and requires it within 24 h of the block time. See the
++      // build copy for the full note.
++      current_date: hexlify(
++        toUtf8Bytes(
++          mrzDateOrUtcToday(
++            (queryProofParams as QueryProofParams & { currentDate?: string }).currentDate
++          )
++        )
++      ),
 +      timestamp_lowerbound: toPaddedHex32(queryProofParams.timestampLowerbound),
 +      timestamp_upperbound: toPaddedHex32(queryProofParams.timestampUpperbound),
 +      identity_count_lowerbound: toPaddedHex32(queryProofParams.identityCountLowerbound),
@@ -1986,7 +2588,14 @@ index 02b4873..cfd61da 100644
        timestamp: toPaddedHex32(passportInfo[1].issueTimestamp),
        identity_counter: toPaddedHex32(passportInfo[0].identityReissueCounter),
      };
-@@ -296,13 +269,12 @@ export class Rarime {
+ 
+-    return circuit.prove(JSON.stringify(inputs), byteCode);
++    const proof = await circuit.prove(JSON.stringify(inputs), byteCode);
++    return Object.freeze({ proof, idStateRoot });
+   }
+ 
+   public getEventNullifier(eventId: bigint): string {
+@@ -296,13 +299,12 @@ export class Rarime {
  
      const byteCode = await circuit.downloadByteCode();
  
@@ -2002,7 +2611,7 @@ index 02b4873..cfd61da 100644
        sk_identity: "0x" + this.config.userConfiguration.userPrivateKey,
      };
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/RarimePassport.ts b/node_modules/@rarimo/rarime-rn-sdk/src/RarimePassport.ts
-index 22e2e25..7d10b21 100644
+index 22e2e25..215584f 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/src/RarimePassport.ts
 +++ b/node_modules/@rarimo/rarime-rn-sdk/src/RarimePassport.ts
 @@ -7,6 +7,16 @@ import { DG1, DG15, SOD } from "@li0ard/tsemrtd";
@@ -2022,10 +2631,11 @@ index 22e2e25..7d10b21 100644
  
  export interface MRZData {
    documentType: string;
-@@ -195,6 +205,47 @@ export class RarimePassport {
+@@ -195,7 +205,48 @@ export class RarimePassport {
      return certificates;
    }
  
+-  public verifyPassport(proposalInfo: ProposalInfo) {
 +  // Resolve this passport's SOD into a Rarimo registerIdentity_<suite> name.
 +  // Returns the full RegisterIdentityCircuitType plus the composed circuit
 +  // name string; throws with a structured reason if the passport's signature
@@ -2067,9 +2677,50 @@ index 22e2e25..7d10b21 100644
 +    return { suite: result.suite, name: buildCircuitName(result.suite) };
 +  }
 +
-   public verifyPassport(proposalInfo: ProposalInfo) {
++  public verifyPassport(proposalInfo: ProposalInfo, currentDate?: string) {
      const mrz = this.getMRZData();
  
+     if (
+@@ -218,16 +269,37 @@ export class RarimePassport {
+       );
+     }
+ 
++    // Birth-date bounds as the query circuit applies them
++    // (dateComparisonEncodedNormalized.circom): the two-digit year reads as
++    // 20xx when the date is before today's YYMMDD and as 19xx otherwise, and
++    // both comparisons are strict. The packed bound used to be compared with
++    // the decimal MRZ number, which refused everyone as soon as a lower bound
++    // was set and never enforced the upper one.
++    const toMrz = (encoded: bigint): string =>
++      Buffer.from(encoded.toString(16).padStart(12, "0"), "hex").toString("ascii");
++    // Today in UTC, as the proof's current_date is built, or the attempt's
++    // own date: the century rule must read the same day the proof will.
++    const now = new Date();
++    const current = Number(
++      currentDate ??
++        `${String(now.getUTCFullYear() % 100).padStart(2, "0")}${String(now.getUTCMonth() + 1).padStart(2, "0")}${String(now.getUTCDate()).padStart(2, "0")}`
++    );
++    const normalized = (yymmdd: string): number => {
++      const raw = Number(yymmdd);
++      return raw + (raw < current ? 1000000 : 0);
++    };
++    const birth = normalized(mrz.birthDate);
++
+     if (
+       proposalInfo.criteria.birthDateLowerbound !== MRZ_ZERO_DATE &&
+-      proposalInfo.criteria.birthDateLowerbound > BigInt(mrz.birthDate)
++      !(normalized(toMrz(proposalInfo.criteria.birthDateLowerbound)) < birth)
+     ) {
+       throw new Error("Birth date is lower than lowerbound");
+     }
+ 
+     if (
+       proposalInfo.criteria.birthDateUpperbound !== MRZ_ZERO_DATE &&
+-      proposalInfo.criteria.birthDateUpperbound < BigInt(mrz.birthDate)
++      !(birth < normalized(toMrz(proposalInfo.criteria.birthDateUpperbound)))
+     ) {
+       throw new Error("Birth date is higher than upperbound");
+     }
 diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/RnNoirModule.ts b/node_modules/@rarimo/rarime-rn-sdk/src/RnNoirModule.ts
 index a1aae99..28b876a 100644
 --- a/node_modules/@rarimo/rarime-rn-sdk/src/RnNoirModule.ts
@@ -3230,3 +3881,12 @@ index 0000000..52c17ec
 +  whitespace();
 +  if (i !== text.length || !bytecode) fail();
 +}
+diff --git a/node_modules/@rarimo/rarime-rn-sdk/src/index.ts b/node_modules/@rarimo/rarime-rn-sdk/src/index.ts
+index caa27e1..70b0c66 100644
+--- a/node_modules/@rarimo/rarime-rn-sdk/src/index.ts
++++ b/node_modules/@rarimo/rarime-rn-sdk/src/index.ts
+@@ -3,3 +3,4 @@ export * from "./RarimeUtils";
+ export * from "./RarimePassport";
+ export * from "./Freedomtool";
+ export { QueryProofParams } from "./types";
++export type { ProposalInfo, ProposalCriteria, ProposalQuestion } from "./types/proposal";

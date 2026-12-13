@@ -15,7 +15,7 @@ import {
 } from '@/constants/rarimo/config';
 import { useNetwork } from '@/contexts/NetworkContext';
 import { assertOnChainConstants } from '@/utils/register-via-noir';
-import { registerHeavyBundledCircuits, REGISTER_CIRCUIT_NAMES } from '@/utils/register-bundled-circuits';
+import { registerHeavyBundledCircuits, BUNDLED_CIRCUIT_NAMES } from '@/utils/register-bundled-circuits';
 import { getOrCreatePrivateKey } from '@/utils/identity';
 import { findCachedProposal } from '@/utils/proposal-cache';
 import { isPassportVotingTarget } from '@/utils/voteResults';
@@ -176,8 +176,9 @@ export default function VotingFlowScreen() {
         // registrator: every document registers through
         // Registration2.registerViaNoir. The names double as the on-chain
         // zkType, so they come from one map (utils/heavy-circuits.ts). The
-        // query circuit and the trusted setup are downloaded by the SDK.
-        await registerHeavyBundledCircuits(REGISTER_CIRCUIT_NAMES);
+        // passport vote circuit is bundled too; the ID-card vote circuit
+        // and the trusted setup are downloaded by the SDK.
+        await registerHeavyBundledCircuits(BUNDLED_CIRCUIT_NAMES);
 
         const storedKey = await getOrCreatePrivateKey();
         setPrivateKey(storedKey);
@@ -539,7 +540,8 @@ export default function VotingFlowScreen() {
   // of a definitive green success. A reverted tx never reaches here (→ error).
   const [voteConfirmed, setVoteConfirmed] = useState(true);
   const handleStep11Success = useCallback((txHash: string, confirmed: boolean) => {
-    setVoteTxId(txHash);
+    // Empty when the vote was found on chain after a lost relayer answer.
+    setVoteTxId(txHash || null);
     setVoteConfirmed(confirmed);
     setVoteSubmissionResult('success');
     // Tell the home tab a vote landed so it knows to do an extra delayed

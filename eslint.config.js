@@ -16,7 +16,6 @@ module.exports = [
       'plugins/**/build/',
       'modules/**/plugin/build/',
       'modules/witnesscalculator/android/',
-      'modules/rapidsnark-wrp/android/',
     ],
   },
 

@@ -157,7 +157,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
           },
           android: {
             // Native dependencies in the vote/register stack (Rarime SDK
-            // Noir module, witnesscalc query_identity, rapidsnark) require an
+            // Noir module, witnesscalculator) require an
             // API 27 floor. Kept at 27 to match.
             minSdkVersion: 27,
             // Google Play requires targetSdkVersion >= 36 (Android 16) for

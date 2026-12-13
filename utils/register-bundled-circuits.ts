@@ -47,11 +47,21 @@ import { HEAVY_CIRCUIT_NAMES } from '@/utils/heavy-circuits';
  * `require()` must stay inside the arrow: calling it is what parses ~3 MB of
  * JSON, and the whole point is that an unasked-for circuit never gets parsed.
  */
+/** SDK registry name of the bundled passport vote circuit. */
+export const PASSPORT_QUERY_CIRCUIT_NAME = 'query_identity_td3';
+
 const LOADERS: Record<string, () => object> = {
   [HEAVY_CIRCUIT_NAMES.passport]: () =>
     require('@/assets/circuits/registerIdentity_1_256_3_5_576_248_NA.json'),
   [HEAVY_CIRCUIT_NAMES.idCard]: () =>
     require('@/assets/circuits/registerIdentity_1_256_1_6_960_248_NA.json'),
+  // Passport (TD3) vote circuit: passport-zk-circuits-noir v0.2.6
+  // `query_identity.json`, whose verification key is the one deployed in
+  // BioPassportVoting on Gnosis. The SDK looks it up under this name for a
+  // 93-byte DG1 (Rarime.generateQueryProof) and has no download URL for it.
+  // The ID-card (TD1) vote circuit is downloaded by the SDK instead.
+  [PASSPORT_QUERY_CIRCUIT_NAME]: () =>
+    require('@/assets/circuits/query_identity_td3.json'),
 };
 
 /**
@@ -65,6 +75,12 @@ export const REGISTER_CIRCUIT_NAMES: string[] = [
 ];
 
 /** Names already handed to the SDK, so repeat calls are cheap. */
+/** Everything the voting flow needs registered before step 7. */
+export const BUNDLED_CIRCUIT_NAMES: string[] = [
+  ...REGISTER_CIRCUIT_NAMES,
+  PASSPORT_QUERY_CIRCUIT_NAME,
+];
+
 const registered = new Set<string>();
 
 /**
@@ -100,6 +116,6 @@ export async function registerHeavyBundledCircuits(only?: string[]): Promise<voi
 
   console.log(
     `[bundled-circuits] registered ${todo.join(', ')} ` +
-    `(${registered.size}/${Object.keys(LOADERS).length} loaded); light + query come from CDN.`,
+    `(${registered.size}/${Object.keys(LOADERS).length} loaded); the ID-card query circuit comes from the CDN.`,
   );
 }

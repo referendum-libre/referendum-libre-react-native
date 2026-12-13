@@ -555,21 +555,11 @@ export default function AccueilScreen() {
   // recap: only show votes a French ID card can actually be used on).
   // Dev mode bypasses the filter so we can see every proposal during testing.
   //
-  // The previous build also filtered Mainnet proposals to only those targeting
-  // the BioPassportVoting contract (`isPassportVotingTarget`). That filter
-  // has been removed now that the voting flow targets TD1 (French ID card)
-  // instead of TD3 (passport) — see Step5/Step6. ID-card-targeted proposals
-  // route to the IDCardVoting deployment at 0x7d73513d64…
-  //
-  // TD1 (CNIe) voting works on BOTH networks: Step11 routes every vote that
-  // is NOT (TD3 passport + Mainnet) through `FreedomTool.submitProposal`,
-  // which auto-routes to the IDCardVoting contract per the proposal's
-  // `sendVoteContractAddress` (Step11.tsx — `usesGroth16MainnetPath` gates the
-  // Groth16 path on `network === 'mainnet' && dg1.length === 93`). Verified
-  // on-chain on Mainnet — see CLAUDE.md ▸ "TD1 voting status" (tx 0xcfceae1c…
-  // on IDCardVoting 0x7D7351…). The Groth16 `castMainnetVote` pipeline
-  // (`utils/mainnet-vote-flow.ts` + `utils/vote-calldata.ts`) is TD3-only and
-  // is never reached for a CNIe vote, so it cannot mis-route one.
+  // Every vote goes through `FreedomTool.submitProposal` (Step11.tsx): the
+  // SDK sends it to the contract the proposal names and picks executeNoir
+  // (passport) or executeTD1Noir (ID card) from the scanned document. A
+  // proposal is therefore for one document type; which type is shown per
+  // proposal from its voting contract (utils/voteResults.ts).
   const eligibleProposals = useMemo(
     () => {
       if (devMode) return proposals;
@@ -722,7 +712,7 @@ export default function AccueilScreen() {
                     ? t('home.docTagPassport')
                     : t('home.docTagIdCard')}
                   {p.criteria.citizenshipWhitelist.length > 0
-                    ? ' ' + p.criteria.citizenshipWhitelist.map((c: string) => {
+                    ? ' ' + p.criteria.citizenshipWhitelist.map((c: bigint | string) => {
                         try {
                           const hex = BigInt(c).toString(16);
                           const bytes = [];
