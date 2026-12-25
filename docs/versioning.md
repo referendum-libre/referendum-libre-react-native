@@ -26,7 +26,7 @@ This app has **two independent version numbers** that must be moved at
 A version bump is a small, self-contained commit. The `bump 1.2.1`-style
 commits touch exactly:
 
-- `app.config.ts` → `version: 'X.Y.Z'`
+- `app.config.ts` → `const APP_VERSION = 'X.Y.Z'`
 - `package.json` → `"version": "X.Y.Z"`
 - `package-lock.json` → mirrors the `package.json` version (run `npm install`
   to update it, don't hand-edit)
@@ -36,6 +36,12 @@ Notes:
 - **Android `versionCode` / `versionName`** are *generated* from
   `app.config.ts` at `npx expo prebuild` time (`android/` is gitignored), so
   there's nothing to hand-edit there. `versionName` = `app.config` `version`.
+  `versionCode` is computed from the version in `app.config.ts`:
+  `major * 1_000_000 + minor * 10_000 + patch * 100 + build` (1.1.0 →
+  1010000). Google Play refuses an upload whose `versionCode` is not higher
+  than the last one, so to upload the *same* version a second time, run the
+  Play workflow (`.github/workflows/android-play.yml`) with `build_number`
+  1, 2, … — it sets `ANDROID_BUILD_NUMBER`, which is added to the code.
 - **`runtimeVersion: { policy: 'appVersion' }`** ties the OTA runtime to the
   app version, so a native bump starts a fresh OTA channel.
 - **`constants/otaVersion.ts` → `OTA_PATCH`**: reset to `0` on every native
