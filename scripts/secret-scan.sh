@@ -11,7 +11,10 @@
 # Opt out per line with `// nosec: <reason>` (JS/TS) or `# nosec: <reason>`
 # (shell, YAML, .env). The reason is required so bypasses stay auditable.
 
-hits=$(git diff --cached --no-color -U0 -- . ':!*.lock' ':!package-lock.json' |
+# Compiled Noir circuits (assets/circuits/*.json) are single-line public
+# release artifacts: the compiler commit hash, ACIR bytecode and error-code
+# literals all match the patterns above and there is no line to annotate.
+hits=$(git diff --cached --no-color -U0 -- . ':!*.lock' ':!package-lock.json' ':!assets/circuits/*.json' |
   grep -E '^\+' | grep -vE '^\+\+\+' |
   grep -ivE '(//|#) *nosec: *[A-Za-z0-9]' |
   perl -pe 's/\b(0x)?[a-fA-F0-9]{40}\b/<ETH_ADDRESS>/g' | # why perl ? on macOS sed ignores `\b`

@@ -15,9 +15,8 @@ config.resolver.extraNodeModules = {
   buffer: require.resolve('buffer'),
 };
 
-// Groth16 vote flow needs to load:
-//   - .dat (cpp witnesscalc binary descriptor, assets/circuits/query_identity.dat)
-//   - .zkey (Groth16 zkey — too big to bundle, downloaded at runtime)
+// 'zkey' and 'dat' date from the retired Groth16 vote flow; nothing bundles
+// such files any more, the extensions are harmless to keep.
 // CSCA bootstrap (utils/icao-master-tree.ts) needs:
 //   - .pem (ICAO master list bundle, assets/certificates/master_000316.pem)
 // None are in Metro's default assetExts, so require() of these files would

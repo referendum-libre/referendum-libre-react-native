@@ -15,9 +15,11 @@ import {
 } from '@/constants/rarimo/config';
 import { useNetwork } from '@/contexts/NetworkContext';
 import { assertOnChainConstants } from '@/utils/register-via-noir';
+import { registerHeavyBundledCircuits, BUNDLED_CIRCUIT_NAMES } from '@/utils/register-bundled-circuits';
 import { getOrCreatePrivateKey } from '@/utils/identity';
 import { findCachedProposal } from '@/utils/proposal-cache';
 import { isPassportVotingTarget } from '@/utils/voteResults';
+import { documentOfContract } from '@/utils/vote-eligibility';
 import { useTranslation } from 'react-i18next';
 import type { PassportData } from '@/modules/e-document';
 
@@ -170,22 +172,14 @@ export default function VotingFlowScreen() {
         const { Rarime: RarimeClass, FreedomTool: FT } =
           await import('@rarimo/rarime-rn-sdk');
 
-        // The voting flow is now TD1 (French ID card) only. The TD1 light
-        // + query_identity circuits are published on Rarimo's GCS bucket
-        // and the SDK fetches them from there on first use — no local
-        // bundle registration needed.
-        //
-        // The TD3 (passport) circuit JSONs are still in assets/circuits/
-        // and are still used by the diagnostic / QA screens that exercise
-        // passport flows out-of-band, but the production voting path
-        // doesn't register them.
-        //
-        // Heavy register circuit — used by the Mainnet registerViaNoir
-        // path (utils/register-via-noir.ts). 3 MB of Noir bytecode bundled
-        // in-app so registration works offline. Same circuit name for both
-        // TD1 and TD3 (the circuit doesn't care about MRZ format).
-        RarimeClass.registerBundledCircuit('registerIdentity_1_256_3_5_576_248_NA', require('@/assets/circuits/registerIdentity_1_256_3_5_576_248_NA.json'));
-        console.log('[FreedomTool] Heavy register circuit bundled; TD1 light + query come from CDN.');
+        // Heavy register circuits — one per document type, bundled in-app
+        // (assets/circuits/) because Mainnet (Gnosis) has no light
+        // registrator: every document registers through
+        // Registration2.registerViaNoir. The names double as the on-chain
+        // zkType, so they come from one map (utils/heavy-circuits.ts). The
+        // passport vote circuit is bundled too; the ID-card vote circuit
+        // and the trusted setup are downloaded by the SDK.
+        await registerHeavyBundledCircuits(BUNDLED_CIRCUIT_NAMES);
 
         const storedKey = await getOrCreatePrivateKey();
         setPrivateKey(storedKey);
@@ -547,7 +541,8 @@ export default function VotingFlowScreen() {
   // of a definitive green success. A reverted tx never reaches here (→ error).
   const [voteConfirmed, setVoteConfirmed] = useState(true);
   const handleStep11Success = useCallback((txHash: string, confirmed: boolean) => {
-    setVoteTxId(txHash);
+    // Empty when the vote was found on chain after a lost relayer answer.
+    setVoteTxId(txHash || null);
     setVoteConfirmed(confirmed);
     setVoteSubmissionResult('success');
     // Tell the home tab a vote landed so it knows to do an extra delayed
@@ -741,6 +736,7 @@ export default function VotingFlowScreen() {
                     passport={passportRef.current ?? undefined}
                     freedomTool={freedomToolRef.current ?? undefined}
                     network={network}
+                    expectedDocument={documentOfContract(network, proposalInfo?.sendVoteContractAddress)}
                   />
                 ) : spacer('s7'),
                 show(7) ? (

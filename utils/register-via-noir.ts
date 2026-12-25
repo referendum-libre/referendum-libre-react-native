@@ -39,6 +39,19 @@ import {
   buildHeavyRegisterInputs,
   slaveCertSmtLeafKey,
 } from '@/utils/heavy-noir-inputs';
+import { heavyCircuitNameForDg1 } from '@/utils/heavy-circuits';
+import { markRegistrationSent } from '@/utils/registration-pending-slot';
+import { assertWouldNotRevert } from '@/utils/relayer-simulation';
+import { isStorageFullError } from '@/utils/storage-errors';
+import {
+  PROOF_GENERATION_FAILED,
+  REGISTRATION_OUTCOME_UNKNOWN,
+} from '@/utils/registration-sentinels';
+
+/** How long the registration relayer gets to answer one POST. A report showed
+ * a POST hanging for 11 minutes; past this bound the answer is treated as
+ * lost and the chain is read instead — the POST is never sent a second time. */
+export const RELAYER_POST_TIMEOUT_MS = 90_000;
 
 // ---------------------------------------------------------------------------
 // 1. ABI fragment for registerViaNoir
@@ -220,6 +233,7 @@ export interface RelayerSubmitResult {
 export async function submitToRegistrationRelayer(
   network: Network,
   calldata: string,
+  pendingOwner?: string,
 ): Promise<RelayerSubmitResult> {
   if (network !== 'mainnet') {
     // We don't have a working `registerViaNoir` deployment on Q-testnet — the
@@ -246,27 +260,60 @@ export async function submitToRegistrationRelayer(
     },
   };
 
-  console.log(`[registerViaNoir] POST ${url} (destination=${body.data.destination}, calldataLen=${calldata.length} hex chars)`);
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+  // Dry run from the relayer's own address first: a call that would revert
+  // is refused here with its real reason, instead of coming back from the
+  // relayer as an opaque HTTP 500.
+  await assertWouldNotRevert({
+    calldata,
+    destination: MAINNET_REGISTRATION_CONTRACT_ADDRESS,
+    label: 'registerViaNoir',
   });
 
-  if (!response.ok) {
-    const errBody = await response.text().catch(() => '(unreadable)');
+  console.log(`[registerViaNoir] POST ${url} (destination=${body.data.destination}, calldataLen=${calldata.length} hex chars)`);
+  // Durable marker BEFORE the POST: if the app dies while the request is in
+  // flight, the next run checks the chain before proving and posting again.
+  await markRegistrationSent({ network, owner: pendingOwner });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), RELAYER_POST_TIMEOUT_MS);
+  let status: number;
+  let statusText: string;
+  let text: string;
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    status = response.status;
+    statusText = response.statusText;
+    text = await response.text();
+  } catch {
+    // The request may or may not have reached the relayer. Never re-POST:
+    // the caller reads the chain to learn what happened.
     throw new Error(
-      `[registerViaNoir] relayer ${response.status} ${response.statusText}: ${errBody}`,
+      `${REGISTRATION_OUTCOME_UNKNOWN} ` +
+        (controller.signal.aborted
+          ? `relayer did not answer within ${RELAYER_POST_TIMEOUT_MS / 1000} s`
+          : 'relayer answer lost (network)'),
     );
+  } finally {
+    clearTimeout(timer);
   }
 
-  const parsed = await response.json();
-  // Shape: {data: {id, type, attributes: {tx_hash}}, included: [...]}
+  if (status < 200 || status >= 300) {
+    throw new Error(`[registerViaNoir] relayer ${status} ${statusText}: ${text}`);
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`${REGISTRATION_OUTCOME_UNKNOWN} relayer answered ${status} with an unreadable body`);
+  }
   const txHash: string | undefined = parsed?.data?.attributes?.tx_hash;
   if (!txHash) {
-    throw new Error(
-      `[registerViaNoir] relayer response missing tx_hash: ${JSON.stringify(parsed)}`,
-    );
+    throw new Error(`${REGISTRATION_OUTCOME_UNKNOWN} relayer answered ${status} without a tx_hash`);
   }
   console.log(`[registerViaNoir] relayer accepted: tx_hash=${txHash}`);
   return { txHash };
@@ -282,13 +329,16 @@ export async function submitToRegistrationRelayer(
 export interface RegisterIdentityViaNoirArgs extends RegisterIdentityExtras {
   network: Network;
   noirProof: HeavyNoirProof;
+  /** Tag of the attempt that owns the pending-registration slot (see
+   * utils/registration-pending-slot.ts). */
+  pendingOwner?: string;
 }
 
 export async function registerIdentityViaNoir(
   args: RegisterIdentityViaNoirArgs,
 ): Promise<RelayerSubmitResult> {
   const calldata = buildRegisterViaNoirCalldata(args);
-  return submitToRegistrationRelayer(args.network, calldata);
+  return submitToRegistrationRelayer(args.network, calldata, args.pendingOwner);
 }
 
 // ---------------------------------------------------------------------------
@@ -301,8 +351,16 @@ export function assertOnChainConstants(): void {
   const expectedNoAa = '0x9a0f175c44aa7c405c6ab99fbc9aa9e2cdc8971d1fea806282f7746205e8b807';
   const expectedZkType = '0xc2be9038dea425da0c44873cf74097e7ed94cfc01c0cc26c130b6542c9a8b575';
 
+  const expectedTd1ZkType = '0xe39d060618707c7996e21efea05e4dd0698ca1fc200d2f7e9b9015a338844f8c'; // nosec: public TD1 zkType keccak, read off Gnosis registerViaNoir txs (2026-12-09)
+
   const actualNoAa = ethers.id(NO_AA_DATA_TYPE_STRING);
   const actualZkType = ethers.id(`${ZK_NOIR_TYPE_PREFIX}_1_256_3_5_576_248_NA`);
+  const actualTd1ZkType = ethers.id(`${ZK_NOIR_TYPE_PREFIX}_1_256_1_6_960_248_NA`);
+  if (actualTd1ZkType.toLowerCase() !== expectedTd1ZkType.toLowerCase()) {
+    throw new Error(
+      `[registerViaNoir] Z_NOIR_PASSPORT (TD1) keccak drift: got ${actualTd1ZkType}, expected ${expectedTd1ZkType}`,
+    );
+  }
 
   if (actualNoAa.toLowerCase() !== expectedNoAa.toLowerCase()) {
     throw new Error(
@@ -339,15 +397,14 @@ const POSEIDON_SMT_ABI = [
   'function getProof(bytes32 key_) view returns (tuple(bytes32 root, bytes32[] siblings, bool existence, bytes32 key, bytes32 value, bool auxExistence, bytes32 auxKey, bytes32 auxValue))',
 ];
 
-const HEAVY_CIRCUIT_NAME = 'registerIdentity_1_256_3_5_576_248_NA';
 
 /**
  * Generate the heavy Noir register proof for a French passport against
  * Mainnet's CertificatesSMT state.
  *
  * Sequence:
- *   1. Compute the SMT leaf key from the slave cert (Poseidon of the
- *      packed RSA modulus — see hashPacked in e-document/helpers/crypto.ts).
+ *   1. Compute the SMT leaf key from the slave cert (sha256(modulus) >> 8
+ *      — see rsaCertificateLeafKey in e-document/helpers/crypto.ts).
  *   2. RPC call to CertificatesSMT.getProof(leaf) on Mainnet L2 — fetches
  *      the current root + 80-deep Merkle siblings. If `existence === false`
  *      the slave cert was never registered (CSCA chain not yet on-chain),
@@ -367,7 +424,21 @@ const HEAVY_CIRCUIT_NAME = 'registerIdentity_1_256_3_5_576_248_NA';
 export async function generateHeavyNoirProof(
   passport: EPassport,
   skIdentityHex: string,
+  circuitName: string,
 ): Promise<HeavyNoirProof> {
+  // prove() takes the bytecode as an explicit argument, so a wrong name here
+  // would prove one document type and declare the other's zkType on-chain
+  // with no error anywhere. Refuse before any network call.
+  const expectedForDoc = heavyCircuitNameForDg1(passport.dg1Bytes);
+  if (expectedForDoc !== circuitName) {
+    throw new Error(
+      `[registerViaNoir][heavy] circuit/document mismatch: asked for "${circuitName}" but ` +
+      `DG1 is ${passport.dg1Bytes.length} bytes, which maps to ` +
+      `${expectedForDoc ? `"${expectedForDoc}"` : 'no heavy circuit (expected 93=TD3 or 95=TD1)'}. ` +
+      'See utils/heavy-circuits.ts.',
+    );
+  }
+
   // ---- 1. SMT leaf key --------------------------------------------------
   const leafKey = slaveCertSmtLeafKey(passport);
   // SECURITY: this leaf is a deterministic hash of the slave cert + chip
@@ -421,10 +492,10 @@ export async function generateHeavyNoirProof(
 
   // ---- 4. Trusted setup + bundled bytecode ------------------------------
   const { Rarime: RarimeClass, NoirCircuitParams } = await import('@rarimo/rarime-rn-sdk');
-  const byteCode = RarimeClass.getBundledCircuit(HEAVY_CIRCUIT_NAME);
+  const byteCode = RarimeClass.getBundledCircuit(circuitName);
   if (!byteCode) {
     throw new Error(
-      `[registerViaNoir][heavy] bundled bytecode missing for ${HEAVY_CIRCUIT_NAME}. ` +
+      `[registerViaNoir][heavy] bundled bytecode missing for ${circuitName}. ` +
       'Call Rarime.registerBundledCircuit() at app init (see app/voting-flow.tsx).',
     );
   }
@@ -434,10 +505,24 @@ export async function generateHeavyNoirProof(
   console.log(`[registerViaNoir][heavy] trusted setup ready`);
 
   // ---- 5. Prove ---------------------------------------------------------
-  const circuit = NoirCircuitParams.fromName(HEAVY_CIRCUIT_NAME);
+  const circuit = NoirCircuitParams.fromName(circuitName);
   const t0 = Date.now();
   console.log(`[registerViaNoir][heavy] prove() starting — expect ~20s on a phone…`);
-  const result = await circuit.prove(JSON.stringify(inputs), byteCode);
+  let result: Awaited<ReturnType<typeof circuit.prove>>;
+  try {
+    result = await circuit.prove(JSON.stringify(inputs), byteCode);
+  } catch (e: any) {
+    // A full disk is a device problem with its own message: keep it as is.
+    if (isStorageFullError(e)) throw e;
+    const detail = e?.message ?? String(e);
+    // Lengths only — no chip contents.
+    console.error(
+      `[registerViaNoir][heavy] prove() FAILED after ${Date.now() - t0}ms — ${circuitName}; ` +
+        `dg1=${passport.dg1Bytes.length}B ec=${passport.sod.encapsulatedContent.length}B ` +
+        `sa=${passport.sod.signedAttributes.length}B branches=${siblings.length}: ${detail}`,
+    );
+    throw new Error(`${PROOF_GENERATION_FAILED} ${circuitName}: ${detail}`);
+  }
   console.log(
     `[registerViaNoir][heavy] prove() OK in ${Date.now() - t0}ms; pub_signals=${result.pub_signals.length} proofLen=${result.proof.length}`,
   );
@@ -446,4 +531,55 @@ export async function generateHeavyNoirProof(
     proof: result.proof,
     pub_signals: result.pub_signals,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 9. Proof generation with certificate bootstrap.
+//
+//    generateHeavyNoirProof throws `[CSCA_MISSING]` when the document's
+//    signing certificate is not yet in CertificatesSMT. Gnosis started with
+//    an empty tree in November 2026, so this is the common case for the
+//    first holder of each DS certificate. Register the certificate
+//    (Registration2.registerCertificate, same relayer), wait for the tree to
+//    show it, then prove again.
+// ---------------------------------------------------------------------------
+export async function proveWithCscaBootstrap(
+  eDoc: EPassport,
+  skIdentityHex: string,
+  circuitName: string,
+  onBootstrap?: () => void,
+): Promise<HeavyNoirProof> {
+  try {
+    return await generateHeavyNoirProof(eDoc, skIdentityHex, circuitName);
+  } catch (e: any) {
+    // Matched on the sentinel, not the body: the body is localised.
+    if (!String(e?.message ?? '').startsWith('[CSCA_MISSING]')) throw e;
+  }
+
+  console.log('[registerViaNoir] signing certificate missing — bootstrapping via registerCertificate');
+  onBootstrap?.();
+  const { registerCscaForSlave } = await import('@/utils/csca-bootstrap');
+  const { txHash, dispatcherName } = await registerCscaForSlave(eDoc.sod.slaveCertificate);
+  console.log(`[registerViaNoir] certificate registration tx: ${txHash} (${dispatcherName})`);
+
+  // The relayer returns when the tx is broadcast. Poll the tree until the
+  // leaf exists: 24 × 2.5 s = 60 s (Gnosis blocks are ~5 s).
+  const provider = new ethers.JsonRpcProvider(
+    RARIME_MAINNET_CONFIG.apiConfiguration.jsonRpcEvmUrl,
+  );
+  const smt = new ethers.Contract(MAINNET_CERT_POSEIDON_SMT_ADDRESS, POSEIDON_SMT_ABI, provider);
+  const leafKey = slaveCertSmtLeafKey(eDoc);
+  let landed = false;
+  for (let i = 0; i < 24 && !landed; i++) {
+    await new Promise((r) => setTimeout(r, 2500));
+    try {
+      landed = (await smt.getProof(leafKey)).existence === true;
+    } catch (probeErr: any) {
+      console.log('[registerViaNoir] certificate SMT probe err:', probeErr?.message ?? probeErr);
+    }
+  }
+  if (!landed) {
+    console.warn('[registerViaNoir] certificate not visible after 60 s — proving anyway');
+  }
+  return generateHeavyNoirProof(eDoc, skIdentityHex, circuitName);
 }

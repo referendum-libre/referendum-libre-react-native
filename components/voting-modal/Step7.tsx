@@ -1,21 +1,39 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, LayoutChangeEvent, Platform, Image, TouchableOpacity, ActivityIndicator } from 'react-native';
+import { View, Text, LayoutChangeEvent, Platform, Image, TouchableOpacity, ActivityIndicator, AppState } from 'react-native';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { createStepSpecificStyles } from './styles';
 import { useColors, Typography } from '@/constants/theme';
 import {
   withRetry,
   formatRpcError,
-  RARIME_MAINNET_CONFIG,
-  MAINNET_CERT_POSEIDON_SMT_ADDRESS,
   type Network,
 } from '@/constants/rarimo/config';
 import type { Rarime, RarimePassport, FreedomTool } from '@rarimo/rarime-rn-sdk';
 import { useTranslation } from 'react-i18next';
 import {
   registerIdentityViaNoir,
-  generateHeavyNoirProof,
+  proveWithCscaBootstrap,
   type HeavyNoirProof,
 } from '@/utils/register-via-noir';
+import { heavyCircuitNameForDg1 } from '@/utils/heavy-circuits';
+import { assertProverCanRun, DEVICE_UNSUPPORTED } from '@/utils/device-support';
+import { docTypeFromDg1 } from '@/utils/passport-key-db';
+import { refusalMessageKey, type VoteDocument } from '@/utils/vote-eligibility';
+import { runRegistration, isTransientRpcError } from '@/utils/registration-submission';
+import {
+  armPendingSlot,
+  clearPendingSlot,
+  markRegistrationSent,
+  pendingSlotAgeMs,
+  writePendingSlot,
+} from '@/utils/registration-pending-slot';
+import {
+  IDENTITY_BOUND_ELSEWHERE,
+  PROOF_GENERATION_FAILED,
+  REGISTRATION_REVERT,
+  isOutcomeUnknown,
+  isRegistrationPending,
+} from '@/utils/registration-sentinels';
 import { EPassport } from '@/utils/e-document/e-document';
 import { expandMrzBirthYear } from '@/utils/mrzDate';
 import { isServiceUnavailableError } from '@/utils/relayer-errors';
@@ -79,6 +97,10 @@ interface Step7Props {
    * 'testnet' falls back to the SDK's light register path (Q-testnet, still
    * broken for TD3 but kept around as a smoke test for the rest of the flow). */
   network?: Network;
+  /** The document the proposal's voting contract accepts, when this build
+   * knows that contract. A different scanned document is refused here,
+   * before registration and long before the vote proof. */
+  expectedDocument?: VoteDocument | null;
 }
 
 const Step7: React.FC<Step7Props> = ({
@@ -93,6 +115,7 @@ const Step7: React.FC<Step7Props> = ({
   passport,
   freedomTool,
   network = 'testnet',
+  expectedDocument,
 }) => {
   const { t } = useTranslation();
   const colors = useColors();
@@ -191,6 +214,17 @@ const Step7: React.FC<Step7Props> = ({
         } catch (e: any) {
           console.error('[Step7] SOD algo extraction failed:', e?.message ?? e);
         }
+        // A proposal is for one document type. If the chip is the other
+        // type, stop now: registering it would succeed, and the vote would
+        // then be refused by the contract after a long proof.
+        const scannedDocument = docTypeFromDg1(passport.dataGroup1);
+        if (expectedDocument && scannedDocument && scannedDocument !== expectedDocument) {
+          console.log(`[Step7] document mismatch: proposal needs ${expectedDocument}, scanned ${scannedDocument}`);
+          throw new Error(
+            '[VOTE_INELIGIBLE] ' + t(refusalMessageKey('wrong-document', expectedDocument)),
+          );
+        }
+
         setStatusText(t('voting.step7CheckingStatus'));
         const status = await withRetry(
           () => rarime.getDocumentStatus(passport),
@@ -280,40 +314,56 @@ const Step7: React.FC<Step7Props> = ({
             throw new Error('Step7: nfcData missing dg1/sod bytes');
           }
 
+          // --------------------------------------------------------------
+          // Routing. Mainnet (Gnosis) has no light registrator and no
+          // RegistrationSimple contract, so BOTH document types register
+          // through the heavy path: a Noir proof over the bundled circuit
+          // for this document, ABI-encoded as Registration2.registerViaNoir
+          // and handed to the registration relayer.
+          //
+          //   mainnet + TD3 (dg1=93) → registerIdentity_1_256_3_5_576_248_NA
+          //   mainnet + TD1 (dg1=95) → registerIdentity_1_256_1_6_960_248_NA
+          //   mainnet + anything else → refused here, nothing is sent
+          //   testnet                → SDK light path (kept for debugging)
+          //
+          // The circuit name is also the on-chain zkType, so it comes from
+          // one map (utils/heavy-circuits.ts) keyed by the chip's own DG1.
+          // --------------------------------------------------------------
           const isTd3 = passport.dataGroup1.length === 93;
-          if (network === 'mainnet' && isTd3) {
-            // ----- HEAVY NOIR PATH (TD3 mainnet only) -----------------
-            // Confirmed 2026-05-18 (probe logs): light-registrator is
-            // broken for TD3 on both networks (HTTP 400 identical), so
-            // the heavy circuit is the only viable path on Mainnet.
-            // The rarime-app's own successful tx at block 2330 used
-            // this exact flow.
-            //
-            // Pipeline (all in utils/register-via-noir.ts):
-            //   1. generateHeavyNoirProof — SMT lookup on Mainnet's
-            //      CertificatesSMT (0xA8b350d6…) + Noir prove() against
-            //      the bundled registerIdentity_1_256_3_5_576_248_NA
-            //      bytecode (3 MB asset, registered at boot). ~20 s on
-            //      the Volla Phone X23.
-            //   2. registerIdentityViaNoir — ABI-encode registerViaNoir
-            //      against Registration2 (0x11BB4B14AA…) + POST to the
-            //      registration-relayer at api.app.rarime.com.
-            //
-            // The relayer submits the tx and returns the hash; we log
-            // it for the user to verify on scan.rarimo.com.
-            //
-            // The skIdentity (BJJ private key) comes from SecureStore
-            // via getOrCreatePrivateKey() — same source the SDK uses for
-            // its light path, so the on-chain `identityKey` is bound to
-            // the user's stable identity across registration + voting.
-            const { getOrCreatePrivateKey } = await import('@/utils/identity');
-            const skIdentityHex = '0x' + (await getOrCreatePrivateKey());
+          const heavyCircuitName = heavyCircuitNameForDg1(passport.dataGroup1);
+          const useHeavyPath = network === 'mainnet';
+          console.log(
+            `[Step7] register route: network=${network} dg1=${passport.dataGroup1.length}B ` +
+              `circuit=${useHeavyPath ? heavyCircuitName ?? 'none' : 'light registrator'}`,
+          );
+          if (useHeavyPath && !heavyCircuitName) {
+            throw new Error(
+              '[VOTE_INELIGIBLE] ' +
+                t('voting.errors.unsupportedDocument', {
+                  defaultValue:
+                    "Ce document n'est pas pris en charge : seuls le passeport et la carte nationale d'identité français peuvent être enregistrés.",
+                }),
+            );
+          }
+
+          // The identity key this run registers. Read once, so the proof,
+          // the in-flight marker and the pending slot all name the same key.
+          const { getOrCreatePrivateKey } = await import('@/utils/identity');
+          const privateKey = await getOrCreatePrivateKey();
+          const passportHash = String(passport.getPassportHash());
+
+          let heavyProof: HeavyNoirProof | null = null;
+          let ecSizeInBits = 0;
+          let pendingOwner: string | undefined;
+
+          const prove = async () => {
+            if (!useHeavyPath || !heavyCircuitName) return;
 
             // Build an EPassport from the NFC scan bytes — needed by the
             // input builder because RarimePassport doesn't expose the
             // ASN.1-parsed slave certificate (e-document does).
             const eDoc = new EPassport({
-              docCode: 'P',
+              docCode: isTd3 ? 'P' : 'I',
               personDetails: nfcData?.personDetails ?? ({} as any),
               dg1Bytes: new Uint8Array(nfcData!.dg1Bytes as Uint8Array),
               sodBytes: new Uint8Array(nfcData!.sodBytes as Uint8Array),
@@ -325,178 +375,112 @@ const Step7: React.FC<Step7Props> = ({
                 : undefined,
             });
 
-            // Diagnostic probe BEFORE the Noir prover runs: the SDK's
-            // noir.aar swallows System.loadLibrary("noir_java") failures
-            // into System.err (logcat only), so when the lib can't load,
-            // reports only show the generic "No implementation found for
-            // …setup_srs". This probe surfaces the REAL dlopen error into
-            // the JS log ring buffer → the error report names its own root
-            // cause (see WitnesscalculatorModule.kt::probeNoirLibrary).
-            // Free when the library is healthy (loadLibrary is idempotent).
-            if (Platform.OS === 'android') {
-              try {
-                const { default: Witnesscalculator } = await import(
-                  '@modules/witnesscalculator/src/WitnesscalculatorModule'
-                );
-                const probe: unknown = (Witnesscalculator as any).probeNoirLibrary?.();
-                if (typeof probe === 'string' && probe !== 'ok') {
-                  console.error(`[noir-probe] System.loadLibrary("noir_java") FAILED: ${probe}`);
-                } else if (probe === 'ok') {
-                  console.log('[noir-probe] noir_java loads OK');
-                }
-              } catch (probeErr: any) {
-                // Older binary without the probe function — not an error.
-                console.log('[noir-probe] probe unavailable:', probeErr?.message ?? probeErr);
-              }
-            }
-
-            // Generate the heavy register proof. If the slave-cert SMT
-            // lookup inside fails (existence=false) it means the CSCA
-            // isn't on chain yet — catch that specific error, bootstrap
-            // the CSCA via `Registration2.registerCertificate(...)`,
-            // wait for the tx to confirm, then re-try the proof gen.
-            // This is what `inid-passport-debug` does in
-            // `passport-debug/index.tsx::register` (`registerCertificate
-            // -> registerByDocument`) — same relayer endpoint, same
-            // master tree, same dispatcher hashes. See
-            // utils/csca-bootstrap.ts for the full pipeline.
-            let heavyProof;
-            try {
-              heavyProof = await generateHeavyNoirProof(eDoc, skIdentityHex);
-            } catch (e: any) {
-              const msg = e?.message ?? '';
-              // Match by `[CSCA_MISSING]` sentinel, not the French body —
-              // the body is localised so a substring match would break in en.
-              const isMissingCsca = msg.startsWith('[CSCA_MISSING]');
-              if (!isMissingCsca) throw e;
-
-              console.log('[Step7][mainnet] CSCA missing — bootstrapping via registerCertificate');
-              setStatusText(t('voting.step7Registering'));
-              const { registerCscaForSlave } = await import('@/utils/csca-bootstrap');
-              const { txHash: cscaTxHash, dispatcherName } =
-                await registerCscaForSlave(eDoc.sod.slaveCertificate);
-              console.log(`[Step7][mainnet] CSCA registration tx: ${cscaTxHash} (${dispatcherName})`);
-
-              // Wait for the slave-cert SMT to reflect the new CSCA.
-              // We don't track the tx state directly (the relayer didn't
-              // return a JSON-RPC tx, just a hash). Poll the SMT until
-              // existence is true OR we hit a sane timeout. ~12 attempts
-              // × 2.5 s ≈ 30 s — generous given L2 block times.
-              const { JsonRpcProvider, Contract } = await import('ethers');
-              const provider = new JsonRpcProvider(
-                RARIME_MAINNET_CONFIG.apiConfiguration.jsonRpcEvmUrl,
-              );
-              const { slaveCertSmtLeafKey } = await import('@/utils/heavy-noir-inputs');
-              const leafKey = slaveCertSmtLeafKey(eDoc);
-              const smtAbi = ['function getProof(bytes32) view returns (tuple(bytes32 root, bytes32[] siblings, bool existence, bytes32 key, bytes32 value, bool auxExistence, bytes32 auxKey, bytes32 auxValue))'];
-              const smt = new Contract(MAINNET_CERT_POSEIDON_SMT_ADDRESS, smtAbi, provider);
-              let landed = false;
-              for (let i = 0; i < 12; i++) {
-                await new Promise((r) => setTimeout(r, 2500));
-                try {
-                  const probe = await smt.getProof(leafKey);
-                  // We're really waiting for the CSCA → CertificatesSMT
-                  // root to update; existence here flips when the slave
-                  // can be inserted under the new CSCA. If the bootstrap
-                  // tx hasn't landed yet, the master tree root is still
-                  // stale and the proof step below will re-fail.
-                  if (probe.existence === false) {
-                    // Still false → bootstrap tx not yet mined. The
-                    // `siblings.length` can also change (root rotated)
-                    // before existence flips, so we don't break early on
-                    // that. Just keep polling.
-                  }
-                  if (probe.existence === true) { landed = true; break; }
-                } catch (probeErr: any) {
-                  console.log('[Step7][mainnet] SMT probe err:', probeErr?.message ?? probeErr);
-                }
-              }
-              if (!landed) {
-                console.warn('[Step7][mainnet] bootstrap tx not visible after 30 s — proceeding anyway');
-              }
-
-              // Retry proof generation. If the tx landed, the slave-cert
-              // SMT lookup inside generateHeavyNoirProof now succeeds (we
-              // can register the slave under the freshly-added CSCA).
-              heavyProof = await generateHeavyNoirProof(eDoc, skIdentityHex);
-            }
-
-            const { txHash } = await registerIdentityViaNoir({
-              network: 'mainnet',
-              noirProof: heavyProof,
-              circuitName: 'registerIdentity_1_256_3_5_576_248_NA',
-              // No Active Authentication on French passports — pass
-              // empty bytes so buildRegisterViaNoirCalldata picks the
-              // P_NO_AA dispatcher (keccak("P_NO_AA")) and emits empty
-              // signature/publicKey fields in the Passport struct.
-              aaPubKeyPem: new Uint8Array(),
-              aaSignature: new Uint8Array(),
-              ecSizeInBits: eDoc.sod.encapsulatedContent.length * 8,
-            });
-            console.log(`[Step7][mainnet] registerViaNoir tx submitted: ${txHash}`);
-          } else {
-            // ----- LIGHT REGISTRATOR PATH -----------------------------
-            // Covers everything except TD3 mainnet: TD1 testnet, TD1
-            // mainnet, TD3 testnet. The SDK posts to /registerid (TD1) or
-            // /register (TD3) on Rarimo's incognito-light-registrator;
-            // the service generates the heavy proof server-side and
-            // submits on-chain. Base URL is set by the Rarime instance's
-            // network config, so the same call routes correctly per
-            // network.
-            //
-            // Note: TD3 testnet on this endpoint has historically returned
-            // HTTP 400 (see td3-spike-blocker memory) — kept here for
-            // completeness but if you're testing TD3, use mainnet.
-            const label = `registerIdentity (light, ${isTd3 ? 'TD3' : 'TD1'}, ${network})`;
-            await withRetry(
-              () => rarime.registerIdentity(passport),
-              { label },
+            // Probe the Noir library BEFORE the prover runs. The SDK's
+            // noir.aar swallows System.loadLibrary("noir_java") failures, so
+            // a phone that cannot load it (unsupported ABI, 16 KB pages)
+            // used to fail a minute later with "No implementation found for
+            // …setup_srs". An explicit negative probe stops here, before
+            // anything is proved or sent, with a message that says so.
+            // Android only; a binary without the probe continues as before.
+            await assertProverCanRun(
+              t('voting.errors.unsupportedPhone', {
+                defaultValue:
+                  'Ce téléphone ne peut pas générer la preuve nécessaire au vote. Utilisez un téléphone compatible.',
+              }),
             );
-            console.log(`[Step7][${network}] light register submitted (${isTd3 ? 'TD3' : 'TD1'})`);
-          }
 
-          // Wait for the registration tx to be mined + indexed in the
-          // RegistrationSMT before declaring success. The relayer ACKs the
-          // moment the tx is broadcast, NOT when it lands on-chain. Rarimo
-          // L2 blocks every ~5 s and SMT indexing trails by a block or two.
-          // Without this poll, `mainnet-vote-flow.readOnChainContext`'s
-          // pre-flight `regSmt.getProof(proofIndex)` races the chain and
-          // throws "not yet registered" ~10–15 s into the vote step — a
-          // confusing dead-end for what was actually a successful
-          // registration. Mirrors the CSCA-bootstrap poll above.
-          if (network === 'mainnet') {
-            console.log('[Step7][mainnet] waiting for registration to land in SMT…');
-            setStatusText(t('voting.step7Confirming'));
-            const POLL_INTERVAL_MS = 2_000;
-            const POLL_TIMEOUT_MS = 60_000;
-            const tConfirmStart = Date.now();
-            let confirmed = false;
-            while (Date.now() - tConfirmStart < POLL_TIMEOUT_MS) {
-              // Abort if Step 7 deactivated (user cancelled / navigated away)
-              // so we don't keep polling and fire callbacks on an inactive step.
-              if (!isActiveRef.current) {
-                console.log('[Step7][mainnet] step deactivated mid-poll — aborting confirmation');
-                return;
+            ecSizeInBits = eDoc.sod.encapsulatedContent.length * 8;
+            heavyProof = await proveWithCscaBootstrap(
+              eDoc,
+              '0x' + privateKey,
+              heavyCircuitName,
+              () => setStatusText(t('voting.step7Registering')),
+            );
+          };
+
+          const submit = async (): Promise<{ txHash?: string }> => {
+            if (useHeavyPath) {
+              if (!heavyCircuitName || !heavyProof) {
+                throw new Error('[Step7] no registration proof to send');
               }
+              const { txHash } = await registerIdentityViaNoir({
+                network: 'mainnet',
+                noirProof: heavyProof,
+                pendingOwner,
+                circuitName: heavyCircuitName,
+                // No Active Authentication on French documents — empty
+                // bytes select the P_NO_AA dispatcher.
+                aaPubKeyPem: new Uint8Array(),
+                aaSignature: new Uint8Array(),
+                ecSizeInBits,
+              });
+              console.log(`[Step7][mainnet] registerViaNoir tx submitted: ${txHash}`);
+              return { txHash };
+            }
+            // Testnet only: the SDK's light registrator. Sent ONCE — a
+            // retry here could post a second registration.
+            await rarime.registerIdentity(passport);
+            console.log(`[Step7][${network}] light register submitted (${isTd3 ? 'TD3' : 'TD1'})`);
+            return {};
+          };
+
+          const attempt = { network, passportHash, privateKey };
+          const { DocumentStatus: Status } = await import('@rarimo/rarime-rn-sdk');
+          // runRegistration owns the sequence: an earlier pending
+          // registration is checked before proving again; a second run for
+          // the same document adopts the first instead of registering twice;
+          // a lost relayer answer is resolved by reading the chain, never by
+          // re-posting; and a confirmation that outlasts the wait is
+          // reported as pending, not as a failure.
+          await runRegistration({
+            network,
+            passportHash,
+            privateKey,
+            prove,
+            submit,
+            // The relayer answers when the tx is broadcast, not when it is
+            // mined. On Mainnet wait for the RegistrationSMT to show it.
+            confirmOnChain: network === 'mainnet',
+            readStatus: async () => {
+              const s = await rarime.getDocumentStatus(passport);
+              console.log('[Step7] Document status:', s);
+              return s === Status.RegisteredWithThisPk
+                ? 'this-key'
+                : s === Status.NotRegistered
+                  ? 'not-registered'
+                  : 'other';
+            },
+            pollOnce: async () => {
               try {
                 const smtProof = await rarime.getSMTProof(passport);
-                if (smtProof.existence) {
-                  confirmed = true;
-                  console.log(`[Step7][mainnet] SMT confirmed in ${Date.now() - tConfirmStart}ms`);
-                  break;
-                }
+                return smtProof.existence ? 'found' : 'absent';
               } catch (e: any) {
-                console.log('[Step7][mainnet] SMT poll err:', e?.message ?? e);
+                if (isTransientRpcError(e)) return 'transient';
+                console.log('[Step7][mainnet] SMT poll err:', String(e?.message ?? e).slice(0, 160));
+                return 'absent';
               }
-              await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
-            }
-            if (!confirmed) {
-              throw new Error(
-                `[Step7] Registration confirmation timed out after ${Math.round((Date.now() - tConfirmStart) / 1000)}s. ` +
-                  'Please retry the vote in a moment.',
-              );
-            }
-          }
+            },
+            onResume: (cb) => {
+              const sub = AppState.addEventListener('change', (s) => {
+                if (s === 'active') cb();
+              });
+              return () => sub.remove();
+            },
+            keepAwake: { activate: activateKeepAwakeAsync, deactivate: deactivateKeepAwake },
+            pendingSlot: {
+              ageMs: () => pendingSlotAgeMs(Date.now(), attempt),
+              arm: () => { pendingOwner = armPendingSlot(attempt); },
+              markSent: () => markRegistrationSent({ network, owner: pendingOwner }),
+              write: () => writePendingSlot({ network, owner: pendingOwner }),
+              clear: () => clearPendingSlot(pendingOwner),
+            },
+            ui: {
+              confirming: () => setStatusText(t('voting.step7Confirming')),
+              stillConfirming: () => setStatusText(t('voting.step7StillConfirming')),
+            },
+            log: (l) => console.log(l),
+          });
+          if (network === 'mainnet') console.log('[Step7][mainnet] registration confirmed in SMT');
         }
 
         if (!isActiveRef.current) {
@@ -518,21 +502,53 @@ const Step7: React.FC<Step7Props> = ({
         // [VOTE_INELIGIBLE] errors carry a French user-facing message that
         // we want to surface verbatim — formatRpcError would replace it
         // with a generic "an error occurred" string.
+        const isUnsupportedDevice = msg.startsWith(DEVICE_UNSUPPORTED);
         const isIneligible = msg.startsWith('[VOTE_INELIGIBLE]');
         // Disk-full / OOM (e.g. ENOSPC downloading the ~300 MB trusted setup,
         // 2026-06-11 reports) — a DEVICE problem: "try later" would be wrong
         // advice, and retrying without freeing space cannot succeed. Checked
         // before the service-down branch so it wins.
-        const isDeviceFull = !isIneligible && isStorageFullError(err);
+        const isDeviceFull = !isIneligible && !isUnsupportedDevice && isStorageFullError(err);
         // 5xx / network / confirmation-timeout → transient SERVER-side failure
         // (e.g. the registration relayer returning HTTP 500). Show an honest
         // "service temporarily unavailable, try again later" message instead of
         // formatRpcError's generic text — and crucially treat it as blocking so
         // the user isn't auto-advanced into a vote that fails with the
         // misleading existence=false / "restore your key".
-        const isServiceDown = !isIneligible && !isDeviceFull && isServiceUnavailableError(err);
+        // Registration outcomes that are not failures of the service:
+        //  - pending / unknown: the registration was sent and has not shown
+        //    on chain within the wait. It may well land; nothing is re-sent.
+        //  - bound elsewhere: the dry run says this identity key is already
+        //    bound to another document.
+        //  - revert / proof failed: the chain or the prover refused. Retrying
+        //    the same thing gives the same answer.
+        const isPending = isRegistrationPending(err) || isOutcomeUnknown(err);
+        const isBoundElsewhere = msg.startsWith(IDENTITY_BOUND_ELSEWHERE);
+        const isRefused =
+          msg.startsWith(REGISTRATION_REVERT) || msg.startsWith(PROOF_GENERATION_FAILED);
+        const isRegistrationOutcome = isPending || isBoundElsewhere || isRefused;
+        const isServiceDown =
+          !isIneligible && !isDeviceFull && !isUnsupportedDevice && !isRegistrationOutcome &&
+          isServiceUnavailableError(err);
         let text: string;
-        if (isIneligible) {
+        if (isUnsupportedDevice) {
+          text = msg.slice(DEVICE_UNSUPPORTED.length).trim();
+        } else if (isPending) {
+          text = t('voting.errors.registrationPending', {
+            defaultValue:
+              "Votre enregistrement a été envoyé mais n'est pas encore confirmé sur la blockchain. Patientez quelques minutes puis recommencez : il ne sera pas envoyé une seconde fois.",
+          });
+        } else if (isBoundElsewhere) {
+          text = t('voting.errors.identityBoundElsewhere', {
+            defaultValue:
+              "La clé de cet appareil est déjà associée à un autre document. Ce document ne peut pas être enregistré avec elle.",
+          });
+        } else if (isRefused) {
+          text = t('voting.errors.registrationRefused', {
+            defaultValue:
+              "L'enregistrement de ce document a été refusé. Réessayer ne changera pas le résultat : envoyez-nous un rapport d'erreur.",
+          });
+        } else if (isIneligible) {
           text = msg.replace('[VOTE_INELIGIBLE]', '').trim();
         } else if (isDeviceFull) {
           text = t('voting.errors.deviceStorageFull', {
@@ -552,7 +568,10 @@ const Step7: React.FC<Step7Props> = ({
         // handleVerificationError keeps the user on Step 7 with this message
         // when the 2nd arg is true, instead of setTimeout(handleNext) which
         // would walk into the vote.
-        const blocking = isIneligible || isDeviceFull || isServiceDown;
+        // Every Step 7 failure keeps the user on Step 7 with its message.
+        // Moving on would walk an unregistered identity into a vote that
+        // cannot succeed, behind a generic error screen.
+        const blocking = true;
         setErrorMessage(text);
         onError?.(text, blocking, err);
       }

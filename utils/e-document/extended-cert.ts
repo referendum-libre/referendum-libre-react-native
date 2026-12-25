@@ -7,7 +7,7 @@ import { Hex } from '@iden3/js-crypto'
 // from it. The only consumer was getSlaveMaster() below, which has been
 // removed because the heavy-register flow doesn't actually need it
 // (slaveCertificateIndex is computed from the slave cert's own modulus
-// via hashPacked — no master-list traversal involved).
+// via rsaCertificateLeafKey — no master-list traversal involved).
 import { ECDSASigValue, ECParameters } from '@peculiar/asn1-ecc'
 import { id_pkcs_1, RSAPublicKey } from '@peculiar/asn1-rsa'
 import { AsnConvert } from '@peculiar/asn1-schema'
@@ -18,8 +18,8 @@ import {
   getPublicKeyFromEcParameters,
   hash512,
   hash512P512,
-  hashPacked,
   namedCurveFromParameters,
+  rsaCertificateLeafKey,
 } from './helpers/crypto'
 import { extractPubKey } from './helpers/misc'
 import { ECDSA_ALGO_PREFIX } from './sod'
@@ -218,7 +218,9 @@ export class ExtendedCertificate {
       const modulusBytes = new Uint8Array(rsa.modulus)
       const unpadded = modulusBytes[0] === 0x00 ? modulusBytes.subarray(1) : modulusBytes
 
-      return hashPacked(unpadded)
+      // sha256(modulus) >> 8 — see rsaCertificateLeafKey for the on-chain
+      // formula this must match.
+      return rsaCertificateLeafKey(unpadded)
     }
 
     if (
@@ -268,8 +270,7 @@ export class ExtendedCertificate {
       // (≤256-bit bigint) — the "512" in the name refers to the input key
       // size (64 bytes = 512 bits), not the output. Pad to 64 hex chars
       // (32 bytes) so the result is a stable bytes32 leaf key and
-      // `Hex.decodeString` never rejects an odd-length input. Same pad
-      // pattern as `hashPacked` in helpers/crypto.ts:50.
+      // `Hex.decodeString` never rejects an odd-length input.
       return Hex.decodeString(hashedHex.padStart(64, '0'))
     }
 

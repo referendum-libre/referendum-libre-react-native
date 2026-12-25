@@ -7,6 +7,13 @@ import { getRandomValues } from 'expo-crypto';
 import { useTranslation } from 'react-i18next';
 import { useDevMode } from '@/contexts/DevModeContext';
 import { loadDevExamplePassportData } from '@/utils/dev-example-passport';
+import { classifyScanError, scanErrorKey } from '@/utils/e-document/scan-error';
+import {
+  ANDROID_SCAN_TIMEOUT_MS,
+  IOS_RETRY_COOLDOWN_MS,
+  IOS_SAFETY_NET_MS,
+  NFC_SCAN_TIMEOUT_MESSAGE,
+} from '@/utils/e-document/nfc-timing';
 
 // Dev shortcut: pretend the NFC scan succeeded by handing the parent the
 // PassportData built from example-passport.json (gitignored). Loads at
@@ -47,6 +54,8 @@ const Step6: React.FC<Step6Props> = ({ containerWidth, mrzData, canData, onAnaly
   const [scanStatus, setScanStatus] = useState("");
   const [scanStep, setScanStep] = useState(0);
   const [showRetry, setShowRetry] = useState(false);
+  // iOS only: Retry stays disabled for a few seconds after a failure.
+  const [retryCoolingDown, setRetryCoolingDown] = useState(false);
   // True when the heuristic below decides the user is holding a passport
   // instead of a French ID card (CNIe). The named state lets the UI render
   // a "please use your ID card" hint instead of a generic NFC error.
@@ -200,6 +209,7 @@ const Step6: React.FC<Step6Props> = ({ containerWidth, mrzData, canData, onAnaly
     }
 
     // Scan NFC on the same screen for both platforms
+    let scanStartedAt: number | undefined;
     try {
       setIsScanning(true);
       setPassportDetected(false);
@@ -234,9 +244,15 @@ const Step6: React.FC<Step6Props> = ({ containerWidth, mrzData, canData, onAnaly
       // logging it would leak the credentials that unlock the chip.
       console.log(`[Step6] Starting scanDocument type=${isPassportFlow ? 'P' : 'I'} key=${useCan ? 'CAN/PACE' : 'MRZ/BAC'}`);
 
+      // 60 s on Android, 75 s on iOS (where CoreNFC's own 60 s sheet is the
+      // real limit). The previous 30 s cut off healthy but slow PACE reads.
+      scanStartedAt = Date.now();
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => reject(new Error('NFC scan timeout')), 30000);
+        timeoutId = setTimeout(
+          () => reject(new Error(NFC_SCAN_TIMEOUT_MESSAGE)),
+          Platform.OS === 'ios' ? IOS_SAFETY_NET_MS : ANDROID_SCAN_TIMEOUT_MS,
+        );
       });
 
       // 'I' = TD1 ID card → PACE polling on Type A, the protocol French
@@ -319,83 +335,73 @@ const Step6: React.FC<Step6Props> = ({ containerWidth, mrzData, canData, onAnaly
       console.error('[Step6] Error details:', errorDetails);
       setDebugError(`${error.name || 'Error'}: ${error.message || 'unknown'}\n\nCode: ${error.code || 'none'}\n\nInfo: ${JSON.stringify(error.userInfo || error.nativeError || {})}\n\nStack: ${error.stack?.substring(0, 200) || 'none'}`);
 
+      // Classify on the raw native text, not the French rewrite:
+      // modules/e-document/index.ts replaces the message before we see it,
+      // consuming the tokens that identify the failure and adding misleading
+      // ones. The rules live in utils/e-document/scan-error.ts and
+      // wrong-document.ts.
+      const elapsedMs = scanStartedAt !== undefined ? Date.now() - scanStartedAt : undefined;
+      const kind = classifyScanError({
+        raw: error?.nativeMessage || error?.message || '',
+        hasSpecificMessage: error?.hasSpecificMessage === true,
+        code: error?.code,
+        flow: isPassportFlow ? 'passport' : 'idCard',
+        elapsedMs,
+      });
+      // Closed vocabulary: the kind and a duration, never the native text.
+      console.log(`[Step6] scan failed kind=${kind}${elapsedMs !== undefined ? ` +${elapsedMs}ms` : ''}`);
+      setIsScanning(false);
+
       // The native module reports a bad key of either kind under the legacy
       // `InvalidMRZKey` name — name whichever one the user actually entered
       // before routing them back to Step 5 to correct it.
-      if (error.message === 'InvalidMRZKey' || error.code === 'InvalidMRZKey') {
+      if (kind === 'invalidMrz') {
         setScanStatus(t(useCan ? 'voting.step6InvalidCan' : 'voting.step6InvalidMrz'));
-        setIsScanning(false);
         if (onGoBack) { setTimeout(() => { onGoBack(); }, 1500); }
         return;
       }
 
-      // Detect that the user held the *wrong* doc type for this flow.
-      // The error-text signals from the native module differ per flow:
-      //
-      // ID-card flow (expecting CNIe, user held passport):
-      //   - "iso14443B" / "Type B": passports are Type B; CNIe scan polls
-      //     Type A only.
-      //   - "no PACE" / "pace not supported": passports usually only do
-      //     BAC, no PACE.
-      //   - "passport" / "passeport" in the translated error text.
-      //   - "BAC" mentioned during a CNIe-mode scan but not "carte".
-      //
-      // Passport flow (expecting passport, user held CNIe):
-      //   - "step2im" / "pace-im": PACE-IM is unambiguously an ID card
-      //     protocol; passports don't speak it.
-      //   - "carte d'identité" in the translated error text.
-      //   - "6982" / "security status not satisfied" on a skipPACE=true
-      //     scan: chip required PACE before BAC — characteristic of CNIe.
-      const errLower = (error.message || '').toLowerCase();
-      const wrongDocDetected = isPassportFlow
-        ? (
-            errLower.includes('step2im') ||
-            errLower.includes('pace-im') ||
-            errLower.includes('im not yet') ||
-            errLower.includes("carte d'identit") ||
-            errLower.includes('pace non support') ||
-            ((errLower.includes('6982') || errLower.includes('security status')) &&
-              !errLower.includes('passeport'))
-          )
-        : (
-            errLower.includes('iso14443b') ||
-            errLower.includes('type b') ||
-            errLower.includes('passport') ||
-            errLower.includes('passeport') ||
-            errLower.includes('no pace') ||
-            errLower.includes('pace not supported') ||
-            (errLower.includes('bac') && !errLower.includes("carte"))
-          );
+      // iOS: a retry within a second or two of a dying CoreNFC session fails
+      // at once with an "unexpected error". Offer Retry only after a pause.
+      const offerRetry = () => {
+        if (Platform.OS !== 'ios') {
+          setShowRetry(true);
+          return;
+        }
+        setRetryCoolingDown(true);
+        setShowRetry(true);
+        setTimeout(() => setRetryCoolingDown(false), IOS_RETRY_COOLDOWN_MS);
+      };
 
-      if (wrongDocDetected) {
+      // A guess from the error text that the user held the other document
+      // type for this flow (the DG1-length check above is the proof).
+      if (kind === 'wrongDocument') {
         setPassportDetected(true);
         setScanStatus('');
-        setIsScanning(false);
-        setShowRetry(true);
+        offerRetry();
         return;
       }
 
-      // "Tag was lost" is the single most common NFC error (user lifted
-      // the document mid-scan, phone wobbled, NFC antenna drifted out of
-      // alignment). The native module reports it verbatim in English, which
-      // leaks through step6ErrorWithMessage's {{message}} substitution as
-      // "Erreur: Tag was lost. Réessayez." — confusing for a French user
-      // and gives no remediation advice. Surface a French-native message
-      // that names the cause AND tells them what to do differently.
-      if (errLower.includes('tag was lost') || errLower.includes('tag connection lost')) {
-        setScanStatus(t('voting.step6TagLostError'));
-        setIsScanning(false);
-        setShowRetry(true);
+      offerRetry();
+
+      if (kind === 'userCancelled') {
+        // The person tapped Cancel on the iOS sheet: nothing went wrong.
+        setDebugError(null);
+        setScanStatus(t('voting.step6Cancelled'));
         return;
       }
-
+      if (kind === 'translated' || (kind === 'canRejected' && !useCan)) {
+        // The module's own French text names the cause (and, for a refused
+        // MRZ key, which fields to check).
+        setScanStatus(error.message);
+        return;
+      }
+      const key = scanErrorKey(kind, docSfx) ?? `voting.step6ReadFailed_${docSfx}`;
       setScanStatus(
-        t('voting.step6ErrorWithMessage', {
-          message: error.message || error.code || t('voting.step6ReadError'),
-        })
+        kind === 'timeout'
+          ? t(key, { antenna: t(Platform.OS === 'ios' ? 'voting.step6AntennaIos' : 'voting.step6AntennaAndroid') })
+          : t(key),
       );
-      setIsScanning(false);
-      setShowRetry(true);
     }
   };
 
@@ -589,10 +595,10 @@ const Step6: React.FC<Step6Props> = ({ containerWidth, mrzData, canData, onAnaly
               document type. */}
           {!passportDetected && (
             <TouchableOpacity
-              style={[stepSpecificStyles.step6Button, isScanning && { opacity: 0.5 }]}
+              style={[stepSpecificStyles.step6Button, (isScanning || retryCoolingDown) && { opacity: 0.5 }]}
               activeOpacity={0.8}
               onPress={() => { setShowRetry(false); setPassportDetected(false); setDebugError(null); setScanStep(0); setScanStatus(''); handleAnalyzePress(); }}
-              disabled={isScanning}
+              disabled={isScanning || retryCoolingDown}
             >
               <Text style={stepSpecificStyles.step6ButtonText}>
                 {isScanning ? t('voting.step6Scanning') : showRetry ? t('common.retry') : t('common.analyze')}

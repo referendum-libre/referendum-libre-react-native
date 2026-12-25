@@ -1,8 +1,8 @@
-import { Hex, poseidon } from '@iden3/js-crypto'
+import { poseidon } from '@iden3/js-crypto'
 import { CurveFnWithCreate } from '@noble/curves/_shortw_utils'
 import { ProjPointType } from '@noble/curves/abstract/weierstrass'
 import { ECParameters } from '@peculiar/asn1-ecc'
-import { toBigInt } from 'ethers'
+import { getBytes, sha256, toBigInt } from 'ethers'
 
 import {
   namedCurveFromOID,
@@ -11,50 +11,25 @@ import {
 } from '@/utils/curves'
 
 /**
- * HashPacked computes the Poseidon hash of 5 elements.
- * This is a TypeScript implementation matching the Go function provided.
+ * CertificatesSMT leaf key for an RSA slave (DS) certificate.
+ *
+ * Mirrors `CRSADispatcher.getCertificateKey()` in rarimo/passport-contracts
+ * since the 2026-09-05 certificate-tree migration:
+ *
+ *     uint256(sha256(certificatePublicKey_)) >> 8
+ *
+ * i.e. the high 248 bits of SHA-256 over the canonical-length modulus
+ * (256 bytes for RSA-2048, *without* the DER INTEGER 0x00 pad byte). The
+ * previous formula — Poseidon over the low 960 bits (`hashPacked`) — was
+ * retired together with every register verifier; proofs built against it
+ * are rejected on-chain.
  */
-export function hashPacked(x509Key: Uint8Array): Uint8Array {
-  if (x509Key.length < 5 * 24) {
-    throw new TypeError('x509Key is too short')
-  }
-
-  const decomposed: bigint[] = new Array(5)
-  let position = x509Key.length
-
-  for (let i = 0; i < 5; i++) {
-    if (position < 24) {
-      throw new TypeError('x509Key is too short')
-    }
-
-    // Extract 24 bytes chunk (3 x 64-bit values = 24 bytes)
-    const chunkBytes = x509Key.slice(position - 24, position)
-    position -= 24
-
-    const element = BigInt('0x' + Buffer.from(chunkBytes).toString('hex'))
-
-    // Reverse byte order in 64-bit chunks
-    let reversed = 0n
-    for (let j = 0; j < 3; j++) {
-      // Extract 64 bits chunk
-      const extracted = (element >> BigInt(j * 64)) & 0xffffffffffffffffn
-      // Build reversed value
-      reversed = (reversed << 64n) | extracted
-    }
-
-    decomposed[i] = reversed
-  }
-
-  try {
-    const hash = poseidon.hash(decomposed)
-    // Pad to 64 hex chars (32 bytes / 256 bits) before decoding. The raw
-    // bigint→hex conversion is variable-length; when the BN254 scalar has
-    // a leading zero nibble (~1/16 of inputs) the resulting hex is odd-
-    // length, and `Hex.decodeString` rejects it with "Invalid hex string".
-    return Hex.decodeString(hash.toString(16).padStart(64, '0'))
-  } catch (error) {
-    throw new TypeError(`Failed to compute Poseidon hash: ${error}`)
-  }
+export function rsaCertificateLeafKey(modulus: Uint8Array): Uint8Array {
+  const digest = getBytes(sha256(modulus))
+  const leaf = new Uint8Array(32)
+  // Shift right by one byte: drop the lowest byte, left-pad with 0x00.
+  leaf.set(digest.subarray(0, 31), 1)
+  return leaf
 }
 
 export function hash512P512(key: Uint8Array): bigint {

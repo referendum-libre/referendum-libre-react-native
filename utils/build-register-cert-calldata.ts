@@ -1,6 +1,6 @@
 /**
  * Build ABI-encoded calldata for `Registration2.registerCertificate(...)` on
- * Mainnet (`0x11BB4B14AA6e4b836580F3DBBa741dD89423B971`).
+ * Mainnet (address in constants/rarimo/mainnet.json).
  *
  * Called by the CSCA bootstrap pre-step in `app/voting-flow.tsx::Step7` when
  * the slave cert isn't yet in the on-chain CertificatesSMT. Reference port
@@ -43,16 +43,16 @@ import {
 import { Certificate } from '@peculiar/asn1-x509';
 import { ethers } from 'ethers';
 import { Buffer } from 'buffer';
+import { MAINNET_REGISTRATION_CONTRACT_ADDRESS } from '@/constants/rarimo/config';
 import type { ExtendedCertificate } from '@/utils/e-document/extended-cert';
 import { ECDSA_ALGO_PREFIX, Sod } from '@/utils/e-document/sod';
 import { extractPubKey } from '@/utils/e-document/helpers/misc';
 import { getPublicKeyFromEcParameters } from '@/utils/e-document/helpers/crypto';
 
-/** Deployed Registration2 on Rarimo Mainnet — owner of the
- * `registerCertificate(...)` entrypoint. Probed against `0x11BB4B14…` (see
- * inid-passport-debug Config.REGISTRATION_CONTRACT_ADDRESS). */
-export const MAINNET_REGISTRATION2_ADDRESS =
-  '0x11BB4B14AA6e4b836580F3DBBa741dD89423B971';
+/** Deployed Registration2 on Mainnet (Gnosis) — owner of the
+ * `registerCertificate(...)` entrypoint. Same value as
+ * MAINNET_REGISTRATION_CONTRACT_ADDRESS; kept under this name for callers. */
+export const MAINNET_REGISTRATION2_ADDRESS = MAINNET_REGISTRATION_CONTRACT_ADDRESS;
 
 /** Minimal ABI for the entrypoint. Static arrays vs tuples — see
  * vote-calldata.ts for why the distinction matters for selector

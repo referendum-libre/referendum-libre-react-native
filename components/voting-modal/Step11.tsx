@@ -8,8 +8,20 @@ import type { ProposalInfo, Rarime, RarimePassport, FreedomTool } from '@rarimo/
 import { useTranslation } from 'react-i18next';
 import { Buffer } from 'buffer';
 import { ensureCircuitsReady } from '@/utils/circuit-preload';
-import { castMainnetVote } from '@/utils/mainnet-vote-flow';
-import { getOrCreatePrivateKey } from '@/utils/identity';
+import {
+  BOUND_RECHECK_ATTEMPTS,
+  BOUND_RECHECK_DELAY_MS,
+  clearOutcome,
+  decideAfterPost,
+  decideBeforeAttempt,
+  voteAttemptKey,
+} from '@/utils/vote-attempt';
+import { docTypeFromDg1 } from '@/utils/passport-key-db';
+import {
+  checkVoteEligibility,
+  documentOfContract,
+  refusalMessageKey,
+} from '@/utils/vote-eligibility';
 import { waitForVoteReceipt } from '@/utils/vote-confirmation';
 import { isServiceUnavailableError } from '@/utils/relayer-errors';
 import { isStorageFullError } from '@/utils/storage-errors';
@@ -35,19 +47,10 @@ interface Step11Props {
   passport?: RarimePassport;
   proposalInfo?: ProposalInfo;
   answerIndex?: number;
-  /** Active network from NetworkContext. The vote path is picked by both
-   * network *and* document type (confirmed with Rarimo team 2026-05-21):
-   *
-   *   TD3 (passport) + mainnet → Groth16 pipeline (utils/mainnet-vote-flow.ts).
-   *     The deployed BioPassportVoting (0x8Dea…) is Groth16; the SDK's
-   *     Noir path doesn't match its ABI.
-   *
-   *   everything else → freedomTool.submitProposal(). The SDK auto-routes
-   *     via `proposalInfo.sendVoteContractAddress` to IDCardVoting/
-   *     executeTD1Noir (TD1) or BioPassportVoting/executeNoir (TD3 testnet),
-   *     and posts to the v3 vote relayer. Base URLs come from the network-
-   *     specific FreedomTool config so the same call works on both networks.
-   */
+  /** Active network from NetworkContext. Used for the receipt read and to
+   * key the attempt; the vote path itself is the same on both networks
+   * (freedomTool.submitProposal, which routes by the proposal's voting
+   * contract and the document's DG1). */
   network?: Network;
 }
 
@@ -81,10 +84,8 @@ const Step11: React.FC<Step11Props> = ({
   // the ID-card variant — the strings only show up after the user has
   // entered Step 11 so passport is virtually always populated by then.
   const docSfx = isTd3Doc ? 'passport' : 'idCard';
-  const usesGroth16MainnetPath = network === 'mainnet' && isTd3Doc;
-  const canSubmitReal = usesGroth16MainnetPath
-    ? rarime && passport && proposalInfo && answerIndex !== undefined
-    : freedomTool && rarime && passport && proposalInfo && answerIndex !== undefined;
+  const canSubmitReal =
+    freedomTool && rarime && passport && proposalInfo && answerIndex !== undefined;
 
   useEffect(() => {
     if (isActive && !hasStarted) {
@@ -138,8 +139,24 @@ const Step11: React.FC<Step11Props> = ({
       // receipt: status 1 → success; status 0 → surface as an error (vote NOT
       // registered); still-pending at timeout → optimistic success flagged
       // unconfirmed so Step12 shows a neutral "awaiting confirmation" message.
+      // One key per (network, proposal, document): if an earlier attempt's
+      // answer was lost, the chain is asked before anything is sent again.
+      const outcomeKey = voteAttemptKey(
+        network,
+        String(proposalInfo!.id),
+        String(passport!.getPassportHash()),
+      );
+      const readAlreadyVoted = () => freedomTool!.isAlreadyVoted(proposalInfo!, rarime!);
+      // The vote is on chain but its transaction id never reached the phone.
+      const finishPending = () => {
+        hasCalledCallback.current = true;
+        console.log('[Step11] vote found on chain after a lost answer: confirmation pending');
+        onSuccess?.('', false);
+      };
+
       const confirmAndFinish = async (txHash: string) => {
         hasCalledCallback.current = true;
+        clearOutcome(outcomeKey);
         setStatusText(t('voting.step11Confirming'));
         try {
           const { JsonRpcProvider } = await import('ethers');
@@ -161,70 +178,54 @@ const Step11: React.FC<Step11Props> = ({
 
       try {
         // ----------------------------------------------------------------
-        // Vote-path routing (by network + doc type, see props comment):
+        // One vote path for every document and network:
+        // freedomTool.submitProposal(). The SDK sends the vote to the
+        // contract the proposal names (proposal.sendVoteContractAddress) and
+        // picks the circuit and entry point from the chip's DG1:
         //
-        //   TD3 + mainnet  → castMainnetVote() Groth16 against
-        //                    BioPassportVoting (this branch).
+        //   passport (93 B) → bundled query_identity_td3 → executeNoir
+        //   ID card  (95 B) → downloaded query_identity  → executeTD1Noir
         //
-        //   everything else → freedomTool.submitProposal() Noir, SDK auto-
-        //                    routes destination per proposal.sendVoteContract
-        //                    (the testnet branch below). Covers TD1 on both
-        //                    networks + TD3 testnet.
+        // A proposal is for one document type. Voting with the other type
+        // is refused by the contract; Step 9 should not offer it.
         // ----------------------------------------------------------------
-        if (usesGroth16MainnetPath) {
-          // `canSubmitReal` already validated these are defined on Mainnet
-          // (rarime + passport + proposalInfo + answerIndex). Non-null
-          // assertions here are safe.
-          const p = passport!;
-          const proposal = proposalInfo!;
-          const ai = answerIndex!;
-
-          setStatusText(t('voting.step11Preparing'));
-          const mrzData = p.getMRZData();
-          const sk = await getOrCreatePrivateKey();
-          const passportHashBig = p.getPassportHash();
-          // RarimeUtils.getProfileKey returns the 64-char hex profile key
-          // (Poseidon of the BJJ pubpoint). We import it lazily to avoid
-          // pulling the SDK into the module evaluation cost on testnet.
-          const { RarimeUtils } = await import('@rarimo/rarime-rn-sdk');
-          const profileKeyHex = RarimeUtils.getProfileKey(sk);
-
-          // answerIndex omitted — anonymous vote (see Step9Vote comment).
-          console.log(`[Step11][mainnet] casting vote on proposal #${proposal.id}`);
-          setStatusText(t('voting.step11GeneratingProof'));
-
-          const { txId } = await castMainnetVote({
-            dg1: new Uint8Array(p.dataGroup1),
-            bjjPrivateKeyHex: sk,
-            passportHash: passportHashBig,
-            profileKey: '0x' + profileKeyHex,
-            proposalId: Number(proposal.id),
-            citizenship: mrzData.issuingCountry,
-            voteIndices: [ai],
-            // On first vote ever, the 757 MB zkey download dominates. Surface
-            // progress through the status line so the user isn't staring at
-            // a silent spinner for many minutes.
-            onZkeyProgress: (p) => {
-              if (p.totalBytesExpectedToWrite > 0) {
-                const pct = Math.round(
-                  (p.totalBytesWritten / p.totalBytesExpectedToWrite) * 100,
-                );
-                setStatusText(t('voting.step11DownloadingData', { percent: pct }));
-              }
-            },
+        // Local refusal before anything is proved or sent: wrong document
+        // for this proposal, closed dates, nationality outside the whitelist.
+        const scannedDocument = docTypeFromDg1(passport!.dataGroup1);
+        if (scannedDocument) {
+          const verdict = checkVoteEligibility(proposalInfo!, scannedDocument, {
+            network,
+            citizenship: passport!.getMRZData().issuingCountry,
           });
-          console.log('[Step11][mainnet] vote tx id:', txId);
-          await confirmAndFinish(txId);
+          if (!verdict.ok) {
+            console.log(`[Step11] proposal #${proposalInfo!.id} refused locally before the proof: ${verdict.reason}`);
+            hasCalledCallback.current = true;
+            const msg = t(
+              refusalMessageKey(
+                verdict.reason,
+                documentOfContract(network, proposalInfo!.sendVoteContractAddress),
+              ),
+            );
+            setStatusText(msg);
+            onError?.(msg);
+            return;
+          }
+        }
+
+        const before = await decideBeforeAttempt({ key: outcomeKey, read: readAlreadyVoted });
+        if (before === 'success-pending') {
+          finishPending();
+          return;
+        }
+        if (before === 'still-unknown') {
+          console.log('[Step11] previous vote outcome still unknown: not sending again');
+          hasCalledCallback.current = true;
+          const msg = t('voting.errors.voteOutcomeUnknown');
+          setStatusText(msg);
+          onError?.(msg);
           return;
         }
 
-        // ----------------------------------------------------------------
-        // SDK Noir flow (freedomTool.submitProposal). Covers everything
-        // except TD3-on-mainnet: TD1 testnet, TD1 mainnet, TD3 testnet.
-        // The SDK reads proposalInfo.sendVoteContractAddress to pick the
-        // right destination (IDCardVoting vs BioPassportVoting) and
-        // selects executeTD1Noir vs executeNoir per doc type internally.
-        // ----------------------------------------------------------------
         const ft = freedomTool!;
         const r = rarime!;
         const p = passport!;
@@ -287,8 +288,12 @@ const Step11: React.FC<Step11Props> = ({
         // to criteria.timestampUpperbound, because the SDK's buildQueryProofParams
         // deliberately bypasses that bound (UINT64_MAX-1) for recently re-registered
         // identities so they can still vote on open proposals.
+        const now = new Date();
+        const two = (n: number) => String(n).padStart(2, '0');
+        const attemptDate =
+          two(now.getUTCFullYear() % 100) + two(now.getUTCMonth() + 1) + two(now.getUTCDate());
         try {
-          await ft.verify(proposal, p, r);
+          await ft.verify(proposal, p, r, attemptDate);
         } catch (vErr: any) {
           console.warn('[Step11] SDK verify() rejected:', vErr?.message);
           throw vErr;
@@ -305,6 +310,10 @@ const Step11: React.FC<Step11Props> = ({
           proposalInfo: proposal,
           rarime: r,
           passport: p,
+          // One UTC date for the whole attempt: the age check, the proof and
+          // the calldata all use it. The contract requires it within 24 h of
+          // the block time, in UTC — a local date behind UTC reverted.
+          currentDate: attemptDate,
         });
 
         console.log('[FreedomTool] Step11: Vote TX hash:', txHash);
@@ -314,15 +323,38 @@ const Step11: React.FC<Step11Props> = ({
         console.error('[FreedomTool] Step11: Error details:', JSON.stringify({ message: err?.message, code: err?.code, data: err?.data, status: err?.status }, null, 2));
         hasCalledCallback.current = true;
         const msg = err?.message || '';
+        // The SDK tags every failure after the POST left the phone. With no
+        // HTTP status the answer was lost (network, or the 90 s bound): the
+        // vote may be on chain. Ask the chain; never send a second time.
+        if (err?.votePostSent && err?.status === undefined) {
+          const boundFired = !!err?.votePostBoundFired;
+          setStatusText(t('voting.step11Confirming'));
+          const decision = await decideAfterPost({
+            key: outcomeKey,
+            outcomeUnknown: true,
+            read: readAlreadyVoted,
+            // A bound that fired means the relayer is still working: re-read
+            // over a window instead of once at the worst moment.
+            ...(boundFired
+              ? { recheck: { attempts: BOUND_RECHECK_ATTEMPTS, delayMs: BOUND_RECHECK_DELAY_MS } }
+              : {}),
+          });
+          if (decision.kind === 'success-pending') {
+            finishPending();
+            return;
+          }
+          const unknownMsg = t('voting.errors.voteOutcomeUnknown');
+          setStatusText(unknownMsg);
+          onError?.(unknownMsg, err);
+          return;
+        }
         let errorMsg: string;
         // Messages thrown by freedomTool.verify()
         if (msg.includes('already voted') || msg.includes('User has already voted')) {
           errorMsg = t(`voting.step9ErrorDescription_${docSfx}`);
         } else if (msg.startsWith('[VOTE_INELIGIBLE]')) {
-          // mainnet-vote-flow.ts uses this prefix when it can identify which
-          // circuit constraint failed (e.g., passport expired vs the proposal's
-          // expirationDateLowerbound). The message after the prefix is already
-          // user-facing French — strip the marker and display verbatim.
+          // The message after the prefix is already user-facing — strip the
+          // marker and display verbatim.
           errorMsg = msg.replace('[VOTE_INELIGIBLE]', '').trim();
         } else if (msg.includes('Voting has not started')) {
           errorMsg = t('voting.step11VotingNotStarted');
