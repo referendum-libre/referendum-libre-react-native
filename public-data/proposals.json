@@ -1,13 +1,13 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-13T00:00:00Z",
+  "updatedAt": "2026-12-25T00:00:00Z",
   "min_supported_app_versions": {
     "android": "1.0.0",
     "ios": "1.0.0"
   },
   "mainnet": {
     "chainId": 100,
-    "active": [],
+    "active": ["76"],
     "devOnly": []
   },
   "testnet": {
