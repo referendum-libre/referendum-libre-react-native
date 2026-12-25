@@ -10,7 +10,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     ...config,
     name: process.env.APP_NAME as string,
     slug: process.env.APP_SLUG as string,
-    version: '1.0.0',
+    version: '1.1.0',
     orientation: 'portrait',
     icon: './assets/images/app-icon.png',
     scheme: process.env.APP_SCHEME,
