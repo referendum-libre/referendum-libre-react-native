@@ -6,7 +6,7 @@ import { ConfigContext, ExpoConfig } from '@expo/config';
 // is needed here.
 
 // The app version. A version bump changes this line (see docs/versioning.md).
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.1.1';
 
 // Android versionCode, derived from APP_VERSION so it never has to be kept in
 // step by hand: major * 1_000_000 + minor * 10_000 + patch * 100 + build.
