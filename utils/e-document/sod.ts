@@ -259,7 +259,7 @@ export class Sod {
   //     const modulusBytes = new Uint8Array(rsa.modulus)
   //     const unpadded = modulusBytes[0] === 0x00 ? modulusBytes.subarray(1) : modulusBytes
 
-  //     return hashPacked(unpadded)
+  //     return rsaCertificateLeafKey(unpadded)
   //   }
 
   //   if (

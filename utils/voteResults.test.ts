@@ -2,6 +2,8 @@ import {
   computeVoteResults,
   isFrenchCompatible,
   FRA_BIGINT,
+  isPassportVotingTarget,
+  isIdCardVotingTarget,
 } from './voteResults';
 
 describe('computeVoteResults', () => {
@@ -108,5 +110,34 @@ describe('isFrenchCompatible', () => {
   it('returns false when FRA is absent from a non-empty whitelist', () => {
     expect(isFrenchCompatible(proposalWithWhitelist([DEU, USA]))).toBe(false);
     expect(isFrenchCompatible(proposalWithWhitelist([USA]))).toBe(false);
+  });
+});
+
+describe('voting contract targets (Mainnet = Gnosis)', () => {
+  // Both read on-chain on 2026-12-13 from ProposalsState.getVotings() at
+  // 0xa85352098017095e3e0B21B3c4864967A9cf44E3 on chain 100.
+  const BIO = '0x078EE3866175D8c14E4b9D21B3cD20909B5b6D14'; // nosec: public contract address
+  const CARD = '0x5f7Df1Cd31646438F08a6B36C41D3555728693Aa'; // nosec: public contract address
+  const L2_BIO = '0x8Dea8065888A14F66ba9Fb944353d898663863cf'; // nosec: archived public contract address
+  const target = (addr: string) => ({ sendVoteContractAddress: addr }) as any;
+
+  it('tags a BioPassportVoting proposal as passport-only', () => {
+    expect(isPassportVotingTarget(target(BIO))).toBe(true);
+    expect(isIdCardVotingTarget(target(BIO))).toBe(false);
+  });
+
+  it('tags an IDCardVoting proposal as ID-card-only', () => {
+    expect(isIdCardVotingTarget(target(CARD))).toBe(true);
+    expect(isPassportVotingTarget(target(CARD))).toBe(false);
+  });
+
+  it('compares addresses case-insensitively', () => {
+    expect(isPassportVotingTarget(target(BIO.toLowerCase()))).toBe(true);
+    expect(isIdCardVotingTarget(target(CARD.toUpperCase().replace('0X', '0x')))).toBe(true);
+  });
+
+  it('no longer recognises the archived L2 passport contract', () => {
+    expect(isPassportVotingTarget(target(L2_BIO))).toBe(false);
+    expect(isIdCardVotingTarget(target(L2_BIO))).toBe(false);
   });
 });

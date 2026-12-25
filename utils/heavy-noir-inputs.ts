@@ -1,7 +1,10 @@
 /**
- * Build the JSON inputs for the heavy Noir register circuit
- * `registerIdentity_1_256_3_5_576_248_NA` (French passport: RSA-2048,
- * SHA-256, TD3, no AA).
+ * Build the JSON inputs for the heavy Noir register circuits. The builder is
+ * shape-agnostic: dg1, ec and sa pass straight through, so the same code
+ * serves the TD3 passport circuit `registerIdentity_1_256_3_5_576_248_NA`
+ * (dg1 93, ec 297, sa 104) and the TD1 ID-card circuit
+ * `registerIdentity_1_256_1_6_960_248_NA` (dg1 95, ec 313, sa 152). Both are
+ * RSA-2048 / SHA-256 / no AA. The table below is the TD3 one.
  *
  * The circuit ABI (extracted from the bundled bytecode JSON) is:
  *
@@ -29,6 +32,8 @@ import { Hex } from '@iden3/js-crypto';
 import { AsnConvert } from '@peculiar/asn1-schema';
 import { RSAPublicKey } from '@peculiar/asn1-rsa';
 import { EPassport } from '@/utils/e-document/e-document';
+import { HEAVY_CIRCUIT_ABI_SHAPES, HEAVY_CIRCUIT_NAMES } from '@/utils/heavy-circuits';
+import { docTypeFromDg1 } from '@/utils/passport-key-db';
 import {
   bytesToBigIntBE,
   rsaBarrettReductionParam,
@@ -137,6 +142,29 @@ export function buildHeavyRegisterInputs(args: BuildHeavyInputsArgs): Record<str
   const sigBytes = passport.sod.signature;
   const sig = splitBy120Bits(sigBytes).map(toHexField);
 
+  // ---- ABI shape pre-flight ----------------------------------------------
+  // dg1, ec and sa are fixed-size Noir arrays (TD1 95/313/152, TD3
+  // 93/297/104). The prover does reject a mismatch, but only ~20 s in and
+  // without naming either length. Look the expected set up from the document
+  // itself and fail in a millisecond instead. Lengths only — no chip contents.
+  const shapeDocType = docTypeFromDg1(passport.dg1Bytes);
+  if (shapeDocType) {
+    const want = HEAVY_CIRCUIT_ABI_SHAPES[shapeDocType];
+    const got = {
+      dg1: passport.dg1Bytes.length,
+      ec: passport.sod.encapsulatedContent.length,
+      sa: passport.sod.signedAttributes.length,
+    };
+    if (got.dg1 !== want.dg1 || got.ec !== want.ec || got.sa !== want.sa) {
+      throw new Error(
+        `[buildHeavyRegisterInputs] this ${shapeDocType} does not match the compiled ` +
+        `${HEAVY_CIRCUIT_NAMES[shapeDocType]} ABI — ` +
+        `dg1 ${got.dg1}/${want.dg1}, ec ${got.ec}/${want.ec}, sa ${got.sa}/${want.sa} (got/expected). ` +
+        'These are fixed-size Noir arrays, so this chip cannot be proved with the bundled bytecode.',
+      );
+    }
+  }
+
   // ---- Encapsulated content + signed attributes (`ec` / `sa`) ------------
   // These are already the exact byte sequences the circuit was compiled for
   // (297 / 104 bytes respectively for our French passport). The Sod
@@ -191,9 +219,10 @@ export function buildHeavyRegisterInputs(args: BuildHeavyInputsArgs): Record<str
 
 /**
  * Compute the CertificatesSMT leaf key for a passport's slave certificate.
- * For RSA slaves this is `Poseidon(packed last 120 bytes of modulus)`;
- * see utils/e-document/helpers/crypto.ts::hashPacked for the exact
- * unpacking algorithm.
+ * For RSA slaves this is `sha256(modulus) >> 8` (high 248 bits over the
+ * canonical-length modulus) — see
+ * utils/e-document/helpers/crypto.ts::rsaCertificateLeafKey. Rarimo
+ * switched Mainnet from the old Poseidon(low 960 bits) leaf on 2026-09-05.
  *
  * Returns a 0x-prefixed bytes32 hex string ready to pass to
  * `CertificatesSMT.getProof(...)`.

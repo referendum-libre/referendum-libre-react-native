@@ -1,14 +1,19 @@
 import { ConfigContext, ExpoConfig } from '@expo/config';
 
+// Per-fork app identity, read from `.env` (committed, public — see
+// CONTRIBUTING.md ▸ "Forking for a new app"). Expo loads `.env`/`.env.local`
+// into process.env automatically before this file runs, so no dotenv setup
+// is needed here.
+
 export default ({ config }: ConfigContext): ExpoConfig => {
   return {
     ...config,
-    name: 'Referendum Libre',
-    slug: 'referendum-libre',
+    name: process.env.APP_NAME as string,
+    slug: process.env.APP_SLUG as string,
     version: '1.0.0',
     orientation: 'portrait',
     icon: './assets/images/app-icon.png',
-    scheme: 'referendumlibre',
+    scheme: process.env.APP_SCHEME,
     userInterfaceStyle: 'automatic',
     newArchEnabled: true,
     splash: {
@@ -18,7 +23,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     },
     ios: {
       supportsTablet: false,
-      bundleIdentifier: 'app.referendumcitoyen.fr',
+      bundleIdentifier: process.env.IOS_BUNDLE_IDENTIFIER,
       deploymentTarget: '16.0',
       infoPlist: {
         ITSAppUsesNonExemptEncryption: false,
@@ -39,7 +44,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       },
     },
     android: {
-      package: 'fr.referendumcitoyen.app',
+      package: process.env.ANDROID_PACKAGE,
       adaptiveIcon: {
         foregroundImage: './assets/images/app-icon-android.png',
         backgroundColor: '#ffffff',
@@ -112,6 +117,11 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       // (was ~290 MB universal). Play Store path uses AAB; Play splits
       // per ABI server-side.
       './plugins/withAndroidAbiSplits.js',
+      // Sets expo.webp.enabled / expo.webp.animated in gradle.properties so
+      // Fresco pulls in its animated-WebP decoder. The illustrated step
+      // animations ship as animated .webp and render as a still first frame on
+      // Android without it. See the file for the full rationale.
+      './plugins/withAnimatedWebp.js',
       [
         './plugins/withNfc.plugin/build/index.js',
         {
@@ -144,30 +154,21 @@ export default ({ config }: ConfigContext): ExpoConfig => {
         {
           ios: {
             deploymentTarget: '16.0',
-            extraPods: [
-              {
-                name: 'NFCPassportReader',
-                git: 'https://github.com/openreferendum/NFCPassportReader.git',
-                // 9201876: conditional .pace polling based on skipPACE.
-                // Built on 69368850 (retains can: param for CAN-PACE).
-                // skipPACE=false (CNIe) → .pace + .iso14443 (Type A detected).
-                // skipPACE=true (passport/BAC) → .iso14443 only (Type B detected).
-                commit: '92018762f6103bf13a12b0bede9539f066de18a9',
-              },
-            ],
           },
           android: {
             // Native dependencies in the vote/register stack (Rarime SDK
-            // Noir module, witnesscalc query_identity, rapidsnark) require an
+            // Noir module, witnesscalculator) require an
             // API 27 floor. Kept at 27 to match.
             minSdkVersion: 27,
-            // Google Play requires targetSdkVersion >= 35 (Android 15) for
-            // every app submitted or updated after 2025-08-31. compileSdk
-            // is bumped to match so the toolchain has the matching public
-            // APIs at compile time. No code changes needed at the floor
-            // level — Expo SDK 54 / RN 0.81 already officially support 35.
-            targetSdkVersion: 35,
-            compileSdkVersion: 35,
+            // Google Play requires targetSdkVersion >= 36 (Android 16) for
+            // every app submitted or updated after 2026-08-31 (the previous
+            // API 35 floor lapses then). compileSdk is bumped to match so the
+            // toolchain has the matching public APIs at compile time. No code
+            // changes needed — RN 0.81's own gradle config already defaults to
+            // targetSdk/compileSdk 36 (AGP 8.11, buildTools 36.0.0), so this
+            // just lifts the expo-build-properties pin up to that default.
+            targetSdkVersion: 36,
+            compileSdkVersion: 36,
             packagingOptions: {
               // The 16 KB-aligned libnoir_java.so in modules/noir-16k/noir.aar
               // is pre-stripped and then patched with patchelf (--add-needed

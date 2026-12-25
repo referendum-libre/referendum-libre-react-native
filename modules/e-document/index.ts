@@ -124,14 +124,21 @@ export async function scanDocument(
     // Enhanced error messages for French users
     let errorMessage = error.message || 'Unknown error during document scan'
 
-    // Check for common error patterns and provide French translations
-    if (errorMessage.includes('6982') || errorMessage.includes('SECURITY STATUS')) {
+    // True when the rewrite below names a specific cause. The catch-all
+    // "Erreur NFC" text does not: Step 6 replaces it with its own message.
+    let hasSpecificMessage = true
+    const lower = errorMessage.toLowerCase()
+
+    // Check for common error patterns and provide French translations.
+    // Case-insensitive: iOS says "Security status not satisfied", which the
+    // old upper-case test missed, sending a wrong CAN to the generic NFC text.
+    if (lower.includes('6982') || lower.includes('security status')) {
       if (documentType === 'I') {
         errorMessage =
           "❌ Erreur d'authentification de la carte d'identité\n\n" +
           "Les cartes d'identité françaises nécessitent le numéro CAN (6 chiffres) " +
           "pour l'authentification PACE.\n\n" +
-          "📍 Trouvez le CAN en bas à droite au dos de votre carte.\n\n" +
+          "📍 Trouvez le CAN en bas à droite au recto de votre carte.\n\n" +
           "Vérifiez également que :\n" +
           "• Le CAN est correct (6 chiffres)\n" +
           "• La date de naissance est au format JJ/MM/AA\n" +
@@ -146,12 +153,14 @@ export async function scanDocument(
           "• Le numéro de passeport est correct\n\n" +
           "Pour les passeports récents, essayez d'ajouter le numéro CAN si disponible."
       }
-    } else if (errorMessage.toLowerCase().includes('can') && errorMessage.toLowerCase().includes('required')) {
+    } else if (documentType === 'I' && lower.includes('can') && lower.includes('required')) {
+      // Gated on documentType: this text is about the CAN printed on a French
+      // ID card and used to be shown during passport scans too.
       errorMessage =
         "❌ CAN obligatoire\n\n" +
         "Les cartes d'identité françaises nécessitent le CAN (6 chiffres) " +
         "pour l'authentification PACE.\n\n" +
-        "📍 Trouvez le CAN en bas à droite au dos de votre carte."
+        "📍 Trouvez le CAN en bas à droite au recto de votre carte."
     } else if (errorMessage.includes('IM not yet implemented') || errorMessage.includes('Step2IM')) {
       errorMessage =
         "❌ Méthode PACE non supportée\n\n" +
@@ -165,11 +174,27 @@ export async function scanDocument(
         "Assurez-vous que :\n" +
         "• Le NFC est activé sur votre téléphone\n" +
         "• Vous maintenez le document contre le téléphone pendant toute la lecture\n" +
-        "• Le document est bien positionné sur le lecteur NFC\n\n" +
-        "Détail: " + (error.message || 'unknown')
+        "• Le document est bien positionné sur le lecteur NFC"
+      // No "Détail: <native text>" line: it put raw English on screen. The
+      // native text stays on the error (nativeMessage) for classification.
+      hasSpecificMessage = false
+    } else {
+      hasSpecificMessage = false
     }
 
-    throw new Error(errorMessage)
+    // Keep the untranslated native message alongside the French one. The
+    // rewrites above consume the tokens that identify the failure ("6982",
+    // "Step2IM", "Security status") and add misleading ones, so Step 6
+    // classifies on nativeMessage (utils/e-document/scan-error.ts).
+    const translated = new Error(errorMessage) as Error & {
+      nativeMessage?: string
+      hasSpecificMessage?: boolean
+      code?: string
+    }
+    translated.nativeMessage = error.message
+    translated.hasSpecificMessage = hasSpecificMessage
+    if (error?.code !== undefined) translated.code = error.code
+    throw translated
   }
 }
 

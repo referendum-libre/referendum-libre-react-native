@@ -3,11 +3,10 @@ import { StyleSheet, FlatList, View, Text, TouchableOpacity, ActivityIndicator, 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Application from 'expo-application';
 import { useColors, Typography, Spacing } from '@/constants/theme';
-import { referendumInfoUrl } from '@/constants/urls';
 import { Svg, Path } from 'react-native-svg';
 import * as WebBrowser from 'expo-web-browser';
 import { useRouter, useFocusEffect } from 'expo-router';
-import { getFreedomToolConfig } from '@/constants/rarime-config';
+import { getFreedomToolConfig } from '@/constants/rarimo/config';
 import type { ProposalInfo } from '@rarimo/rarime-rn-sdk';
 import { useTranslation } from 'react-i18next';
 import { useDevMode } from '@/contexts/DevModeContext';
@@ -28,6 +27,7 @@ import {
   type ProposalIndex,
 } from '@/utils/proposal-index';
 import { computeVoteResults, isFrenchCompatible, isPassportVotingTarget } from '@/utils/voteResults';
+import { documentOfContract } from '@/utils/vote-eligibility';
 import { shouldShowUpdateNotice, UPDATE_NOTICE_DISMISSED_KEY } from '@/utils/update-notice';
 import UpdateNoticeBanner from '@/components/UpdateNoticeBanner';
 import { consumePendingVote } from '@/utils/post-vote-refresh';
@@ -556,27 +556,24 @@ export default function AccueilScreen() {
   // recap: only show votes a French ID card can actually be used on).
   // Dev mode bypasses the filter so we can see every proposal during testing.
   //
-  // The previous build also filtered Mainnet proposals to only those targeting
-  // the BioPassportVoting contract (`isPassportVotingTarget`). That filter
-  // has been removed now that the voting flow targets TD1 (French ID card)
-  // instead of TD3 (passport) — see Step5/Step6. ID-card-targeted proposals
-  // route to the IDCardVoting deployment at 0x7d73513d64…
-  //
-  // TD1 (CNIe) voting works on BOTH networks: Step11 routes every vote that
-  // is NOT (TD3 passport + Mainnet) through `FreedomTool.submitProposal`,
-  // which auto-routes to the IDCardVoting contract per the proposal's
-  // `sendVoteContractAddress` (Step11.tsx — `usesGroth16MainnetPath` gates the
-  // Groth16 path on `network === 'mainnet' && dg1.length === 93`). Verified
-  // on-chain on Mainnet — see CLAUDE.md ▸ "TD1 voting status" (tx 0xcfceae1c…
-  // on IDCardVoting 0x7D7351…). The Groth16 `castMainnetVote` pipeline
-  // (`utils/mainnet-vote-flow.ts` + `utils/vote-calldata.ts`) is TD3-only and
-  // is never reached for a CNIe vote, so it cannot mis-route one.
+  // Every vote goes through `FreedomTool.submitProposal` (Step11.tsx): the
+  // SDK sends it to the contract the proposal names and picks executeNoir
+  // (passport) or executeTD1Noir (ID card) from the scanned document. A
+  // proposal is therefore for one document type; which type is shown per
+  // proposal from its voting contract (utils/voteResults.ts).
   const eligibleProposals = useMemo(
     () => {
       if (devMode) return proposals;
-      return proposals.filter(isFrenchCompatible);
+      // On Mainnet, also hide a proposal whose voting contract this build
+      // does not know: it could not say which document votes on it.
+      return proposals.filter(
+        (p) =>
+          isFrenchCompatible(p) &&
+          (network !== 'mainnet' ||
+            documentOfContract(network, p.sendVoteContractAddress) !== null),
+      );
     },
-    [proposals, devMode]
+    [proposals, devMode, network]
   );
   const activeProposals = useMemo(() => eligibleProposals.filter(isActive), [eligibleProposals]);
   const pastProposals = useMemo(() => eligibleProposals.filter(p => !isActive(p)), [eligibleProposals]);
@@ -713,17 +710,20 @@ export default function AccueilScreen() {
                   accepts a passport or an ID card, and for which country.
                   Tag the doc type by voting contract, not selector:
                   selector is a field-reveal bitmask shared by ID and
-                  passport proposals (e.g. 39457 appears on both). The
-                  authoritative signal is sendVoteContractAddress —
-                  BioPassportVoting → passport, everything else (currently
-                  IDCardVoting `0x7d73…`) → ID card. */}
+                  passport proposals. A proposal is for one document type;
+                  the same question for the other type is a separate
+                  entry with its own tally. */}
               <View style={styles.docTagBadge}>
                 <Text style={styles.docTagText}>
-                  {isPassportVotingTarget(p)
-                    ? t('home.docTagPassport')
-                    : t('home.docTagIdCard')}
+                  {(() => {
+                    const doc = documentOfContract(network, p.sendVoteContractAddress);
+                    if (doc === 'passport') return t('home.docTagPassport');
+                    if (doc === 'idCard') return t('home.docTagIdCard');
+                    // Testnet pins no contract: keep the historical default.
+                    return network === 'mainnet' ? t('home.docTagUnknown') : t('home.docTagIdCard');
+                  })()}
                   {p.criteria.citizenshipWhitelist.length > 0
-                    ? ' ' + p.criteria.citizenshipWhitelist.map((c: string) => {
+                    ? ' ' + p.criteria.citizenshipWhitelist.map((c: bigint | string) => {
                         try {
                           const hex = BigInt(c).toString(16);
                           const bytes = [];
@@ -747,7 +747,7 @@ export default function AccueilScreen() {
             activeOpacity={0.7}
             accessibilityRole="link"
             accessibilityLabel={t('home.referendumLearnMore')}
-            onPress={() => WebBrowser.openBrowserAsync(referendumInfoUrl(p.id))}
+            onPress={() => WebBrowser.openBrowserAsync(`${process.env.EXPO_PUBLIC_REFERENDUMS_BASE_URL}${p.id}`)}
             style={styles.learnMoreLink}
           >
             <Text style={styles.learnMoreText}>{t('home.referendumLearnMore')}</Text>

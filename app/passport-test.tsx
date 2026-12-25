@@ -25,7 +25,7 @@ import { Rarime, RarimePassport, RarimeUtils, DocumentStatus, FreedomTool } from
 import type { ProposalInfo } from "@rarimo/rarime-rn-sdk";
 import * as SecureStore from "expo-secure-store";
 import { Buffer } from "buffer";
-import { RARIME_TESTNET_CONFIG, PRIVATE_KEY_STORAGE_KEY, FREEDOM_TOOL_CONFIG } from "@/constants/rarime-config";
+import { RARIME_TESTNET_CONFIG, PRIVATE_KEY_STORAGE_KEY, FREEDOM_TOOL_CONFIG } from "@/constants/rarimo/config";
 
 // Format MRZ date (YYMMDD) to human-readable (DD/MM/YYYY)
 const formatMRZDate = (mrzDate: string | null, isExpiry: boolean = false): string => {
@@ -64,9 +64,15 @@ export default function PassportTestScreen() {
   const consecutiveMatchRef = React.useRef(0);
 
   // MRZ data for passport reading
-  const [documentNo, setDocumentNo] = React.useState("");
-  const [birthDate, setBirthDate] = React.useState(""); // JJ/MM/AA format for display
-  const [expiryDate, setExpiryDate] = React.useState(""); // JJ/MM/AA format for display
+  const [documentNo, setDocumentNo] = React.useState(
+    () => process.env.EXPO_PUBLIC_DEV_MRZ_DOCUMENT_NO?.trim().toUpperCase() || ""
+  );
+  const [birthDate, setBirthDate] = React.useState(
+    () => process.env.EXPO_PUBLIC_DEV_MRZ_BIRTH_DATE || ""
+  ); // JJ/MM/AA format for display
+  const [expiryDate, setExpiryDate] = React.useState(
+    () => process.env.EXPO_PUBLIC_DEV_MRZ_EXPIRY_DATE || ""
+  ); // JJ/MM/AA format for display
 
   // NFC Debug logs state
   const [nfcLogs, setNfcLogs] = React.useState<string[]>([]);

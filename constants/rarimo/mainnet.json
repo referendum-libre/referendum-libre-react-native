@@ -1,0 +1,31 @@
+{
+  "chainId": 100,
+  "rarime": {
+    "contractsConfiguration": {
+      "stateKeeperAddress": "0x5228826C38D322302470463346dc60341F52b6b9",
+      "registerSimpleContractAddress": "0x0000000000000000000000000000000000000000",
+      "poseidonSmtAddress": "0xF8432966Cc9e34673f707F85cB30789d227FCF2a"
+    },
+    "apiConfiguration": {
+      "jsonRpcEvmUrl": "https://rpc.gnosischain.com",
+      "rarimeApiUrl": "https://do.rarimo.com"
+    }
+  },
+  "freedomTool": {
+    "contracts": {
+      "proposalStateAddress": "0xa85352098017095e3e0B21B3c4864967A9cf44E3"
+    },
+    "api": {
+      "ipfsUrl": "https://do.rarimo.com",
+      "votingRelayerUrl": "https://do.rarimo.com",
+      "votingRpcUrl": "https://rpc.gnosischain.com"
+    }
+  },
+  "registrationContractAddress": "0x31002550646F755A5BCcC2b45150524fC9675e34",
+  "certPoseidonSmtAddress": "0x1CF1D4f237e2b92E8EC1eC705b556e6841125dC4",
+  "bioPassportVotingAddress": "0x078EE3866175D8c14E4b9D21B3cD20909B5b6D14",
+  "idCardVotingAddress": "0x5f7Df1Cd31646438F08a6B36C41D3555728693Aa",
+  "registrationRelayerEoa": "0xB03f13412c28b788cFC2CFD895AA2Df486fa84A7",
+  "explorerTxBaseUrl": "https://gnosisscan.io/tx/",
+  "defaultProposalId": "1"
+}

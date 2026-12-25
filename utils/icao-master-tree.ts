@@ -275,6 +275,26 @@ export function pemToDerList(pem: string): Uint8Array[] {
   return out;
 }
 
+/**
+ * Same as `pemToDerList`, but yields to the event loop every ~16 ms. The
+ * bundled master list holds several hundred certificates; decoding them in
+ * one synchronous pass froze the JS thread at the moment Step 7 starts (the
+ * spinner stalled and the Rarime init sharing the thread was held up).
+ */
+export async function pemToDerListAsync(pem: string): Promise<Uint8Array[]> {
+  const out: Uint8Array[] = [];
+  let lastYield = Date.now();
+  for (const match of pem.matchAll(PEM_RE)) {
+    const b64 = match[1].replace(/\s+/g, '');
+    out.push(new Uint8Array(Buffer.from(b64, 'base64')));
+    if (Date.now() - lastYield > 16) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      lastYield = Date.now();
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Hashing
 // ---------------------------------------------------------------------------

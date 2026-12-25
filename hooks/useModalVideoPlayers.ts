@@ -1,206 +1,79 @@
 import { useCallback } from 'react';
-import { Platform } from 'react-native';
 import { useVideoPlayer } from 'expo-video';
 
+// ---------------------------------------------------------------------------
+// One player, one codec.
+//
+// The voting flow used to run six VideoPlayers — one per illustrated step —
+// which meant up to four concurrent ExoPlayer/MediaCodec instances on Android
+// through the ±1 sliding window. That many hardware decoders in flight is a
+// documented stressor for the vendor-codec use-after-free that crashes media3
+// in SampleDataQueue.readData -> DirectByteBuffer.put -> memcpy, and the
+// workaround at the time (static PNG posters on Android) cost the animation
+// entirely on those steps.
+//
+// Those step clips were all short silent loops of a flat-shaded illustration,
+// so they now ship as animated WebP (assets/webp) rendered through
+// react-native's Image. No ExoPlayer, no MediaCodec: Fresco decodes them on
+// Android — via the animated-webp module that plugins/withAnimatedWebp.js
+// enables — and iOS decodes them natively. That restores motion on Android
+// *and* removes the codecs.
+//
+// The Step 4 intro is the one genuine video: full-bleed, six seconds, with a
+// skip affordance. It keeps a real player — and it is now the only one, so the
+// concurrent-codec pressure that caused the crash is gone by construction.
+// ---------------------------------------------------------------------------
+
 export function useModalVideoPlayers() {
-  const isAndroid = Platform.OS === 'android';
-
-  // Create video players - on Android, some might be null if videos don't load
-  // Video 1 - Not working on Android, use null
-  const player1 = useVideoPlayer(
-    Platform.select({
-      ios: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__4846_0.mp4'),
-      android: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__4900_0_android.mp4'), // Use working video 2 as fallback
-    })!,
-    player => {
-      player.loop = true;
-      player.muted = true;
-      player.audioMixingMode = 'mixWithOthers';
-      player.pause();
-    }
-  );
-
-  // Video 2 - Working on Android
-  const player2 = useVideoPlayer(
-    Platform.select({
-      ios: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__4900_0.mp4'),
-      android: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__4900_0_android.mp4'),
-    })!,
-    player => {
-      player.loop = true;
-      player.muted = true;
-      player.audioMixingMode = 'mixWithOthers';
-      player.pause();
-    }
-  );
-
-  // Video 3 - Not working on Android, use video 2 as fallback
-  const player3 = useVideoPlayer(
-    Platform.select({
-      ios: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__5078_0.mp4'),
-      android: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__4900_0_android.mp4'), // Use working video 2 as fallback
-    })!,
-    player => {
-      player.loop = true;
-      player.muted = true;
-      player.audioMixingMode = 'mixWithOthers';
-      player.pause();
-    }
-  );
-
-  // Video 4 - Not working on Android, use video 2 as fallback
-  const player4 = useVideoPlayer(
-    Platform.select({
-      ios: require('@/assets/videos/phoneOverCard.mp4'),
-      android: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__4900_0_android.mp4'), // Use working video 2 as fallback
-    })!,
-    player => {
-      player.loop = true;
-      player.muted = true;
-      player.audioMixingMode = 'mixWithOthers';
-      player.pause();
-    }
-  );
-
-  // Video 5 - Not working on Android, use video 2 as fallback
-  const player5 = useVideoPlayer(
-    Platform.select({
-      ios: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__5198_0.mp4'),
-      android: require('@/assets/videos/kling_20250904_Image_to_Video_A_playful__4900_0_android.mp4'), // Use working video 2 as fallback
-    })!,
-    player => {
-      player.loop = true;
-      player.muted = true;
-      player.audioMixingMode = 'mixWithOthers';
-      player.pause();
-    }
-  );
-
-  // Intro video — full-bleed clip that plays *above* the Step 4 "Démarrer
-  // l'analyse" content as a teaching screen. Same source for both platforms;
-  // Android uses a re-muxed .mp4 (H.264 Baseline, faststart) so Media3
-  // ExoPlayer takes the standard MP4 extractor path and hardware-decodes via
+  // Intro video — full-bleed clip that plays *above* the Step 4 content as a
+  // teaching screen. Android uses a re-muxed .mp4 (H.264 Baseline, faststart)
+  // so Media3 takes the standard MP4 extractor path and hardware-decodes via
   // MediaCodec on every device.
+  // Placeholder — the original Step 4 intro clip was removed (copyright).
+  // TODO: replace assets/videos/intro-placeholder.mp4 with a licensed intro.
   const playerIntro = useVideoPlayer(
-    // Placeholder — the original Step 4 intro clip was removed (copyright).
-    // TODO: replace assets/videos/intro-placeholder.mp4 with a licensed intro.
     require('@/assets/videos/intro-placeholder.mp4'),
     player => {
       player.loop = true;
       player.muted = true;
       player.audioMixingMode = 'mixWithOthers';
+      // Preload but don't play; handleStepChange starts it when Step 4 arrives.
       player.pause();
     }
   );
 
-  const handleStepChange = useCallback((nextStep: number) => {
-    // On Android, add small delay to let player initialize before playing
-    const playDelay = isAndroid ? 100 : 0;
+  const safePause = (player: any) => {
+    try {
+      if (player && typeof player.pause === 'function') {
+        player.pause();
+      }
+    } catch (e) { /* Ignore errors from released players */ }
+  };
 
-    const safePlay = (player: any) => {
+  const handleStepChange = useCallback((nextStep: number) => {
+    // Step 4 shows the intro clip ahead of the existing card content; every
+    // other step's motion is a GIF and needs no playback control.
+    if (nextStep === 4) {
+      // Small delay on Android to let the player initialize before playing.
       setTimeout(() => {
         try {
-          if (player && typeof player.play === 'function') {
-            player.play();
+          if (playerIntro && typeof playerIntro.play === 'function') {
+            playerIntro.play();
           }
         } catch (e) { /* Ignore errors from released players */ }
-      }, playDelay);
-    };
-
-    const safePause = (player: any) => {
-      try {
-        if (player && typeof player.pause === 'function') {
-          player.pause();
-        }
-      } catch (e) { /* Ignore errors from released players */ }
-    };
-
-    // Handle video playback for each step
-    switch (nextStep) {
-      case 1:
-        safePlay(player1);
-        break;
-      case 2:
-        safePause(player1);
-        safePlay(player2);
-        break;
-      case 3:
-        safePause(player2);
-        safePlay(player3);
-        break;
-      case 4:
-        safePause(player3);
-        safePlay(player1);
-        // Step 4 has an iOS-only intro phase that plays the intro video
-        // ahead of the existing card content. Kick it off in parallel so
-        // the user sees motion the instant the slide arrives.
-        safePlay(playerIntro);
-        break;
-      case 5:
-        safePause(player1);
-        safePause(playerIntro);
-        break;
-      case 6:
-        safePlay(player4);
-        break;
-      case 7:
-        safePause(player4);
-        safePlay(player5);
-        break;
-      case 9:
-        safePlay(player3);
-        break;
-      case 10:
-        safePause(player3);
-        break;
+      }, 100);
+    } else if (nextStep === 5) {
+      safePause(playerIntro);
     }
-  }, [player1, player2, player3, player4, player5, playerIntro, isAndroid]);
+  }, [playerIntro]);
 
   const pauseAll = useCallback(() => {
-    try {
-      if (player1 && typeof player1.pause === 'function') {
-        player1.pause();
-      }
-    } catch (e) { /* Ignore errors from released players */ }
-    try {
-      if (player2 && typeof player2.pause === 'function') {
-        player2.pause();
-      }
-    } catch (e) { /* Ignore errors from released players */ }
-    try {
-      if (player3 && typeof player3.pause === 'function') {
-        player3.pause();
-      }
-    } catch (e) { /* Ignore errors from released players */ }
-    try {
-      if (player4 && typeof player4.pause === 'function') {
-        player4.pause();
-      }
-    } catch (e) { /* Ignore errors from released players */ }
-    try {
-      if (player5 && typeof player5.pause === 'function') {
-        player5.pause();
-      }
-    } catch (e) { /* Ignore errors from released players */ }
-    try {
-      if (playerIntro && typeof playerIntro.pause === 'function') {
-        playerIntro.pause();
-      }
-    } catch (e) { /* Ignore errors from released players */ }
-  }, [player1, player2, player3, player4, player5, playerIntro]);
-
-  const pauseVerificationVideo = useCallback(() => {
-    try {
-      if (player5 && typeof player5.pause === 'function') {
-        player5.pause();
-      }
-    } catch (e) { /* Ignore errors from released players */ }
-  }, [player5]);
+    safePause(playerIntro);
+  }, [playerIntro]);
 
   return {
-    players: { player1, player2, player3, player4, player5, playerIntro },
+    players: { playerIntro },
     handleStepChange,
     pauseAll,
-    pauseVerificationVideo,
   };
 }

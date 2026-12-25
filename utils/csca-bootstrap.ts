@@ -37,7 +37,7 @@ import {
   buildIcaoMasterTreeAsync,
   extractAuthorityKeyIdentifier,
   extractSubjectKeyIdentifier,
-  pemToDerList,
+  pemToDerListAsync,
   pubKeyBytesFromSpki,
   spkiFromCert,
   type IcaoMasterTree,
@@ -46,7 +46,8 @@ import {
   buildRegisterCertificateCalldata,
   MAINNET_REGISTRATION2_ADDRESS,
 } from '@/utils/build-register-cert-calldata';
-import { RARIME_MAINNET_CONFIG } from '@/constants/rarime-config';
+import { assertWouldNotRevert } from '@/utils/relayer-simulation';
+import { RARIME_MAINNET_CONFIG } from '@/constants/rarimo/config';
 import { JsonRpcProvider, Contract, keccak256, toUtf8Bytes, ZeroAddress } from 'ethers';
 import i18n from 'i18next';
 
@@ -95,13 +96,19 @@ export async function ensureMastersCache(): Promise<CachedMasters> {
       encoding: FileSystem.EncodingType.UTF8,
     });
     const t0 = Date.now();
-    const cscaDers = pemToDerList(pem);
+    const cscaDers = await pemToDerListAsync(pem);
     console.log(`[csca-bootstrap] PEM parsed: ${cscaDers.length} CSCAs in ${Date.now() - t0}ms`);
 
     const t1 = Date.now();
     const bySki = new Map<string, MasterEntry>();
     let skipNoSki = 0;
+    let lastYield = Date.now();
     for (const der of cscaDers) {
+      // ASN.1 parsing of each certificate: yield so the UI keeps moving.
+      if (Date.now() - lastYield > 16) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        lastYield = Date.now();
+      }
       const ski = extractSubjectKeyIdentifier(der);
       if (!ski) { skipNoSki++; continue; }
       try {
@@ -145,6 +152,8 @@ export async function ensureMastersCache(): Promise<CachedMasters> {
 // `registrationManager.relayerRegister(callData, destination)`.
 // ---------------------------------------------------------------------------
 
+const CSCA_POST_TIMEOUT_MS = 90_000;
+
 interface RelayerResponse {
   data: { attributes: { tx_hash: string } };
 }
@@ -157,13 +166,32 @@ async function postCalldataToRelayer(
     RARIME_MAINNET_CONFIG.apiConfiguration.rarimeApiUrl +
     '/integrations/registration-relayer/v1/register';
   const body = { data: { tx_data: calldata, destination, no_send: false } };
+  // Dry run first, so a revert carries its reason instead of an HTTP 500.
+  await assertWouldNotRevert({ calldata, destination, label: 'registerCertificate' });
   console.log(`[csca-bootstrap] POST ${url} destination=${destination} calldataLen=${calldata.length}`);
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const text = await resp.text();
+  // Bounded like the registration POST. A lost answer here is harmless to
+  // retry later: registering a certificate twice reverts without side effect.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CSCA_POST_TIMEOUT_MS);
+  let resp: Response;
+  let text: string;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    text = await resp.text();
+  } catch (e: any) {
+    throw new Error(
+      controller.signal.aborted
+        ? `[csca-bootstrap] relayer request timed out after ${CSCA_POST_TIMEOUT_MS / 1000} s`
+        : `[csca-bootstrap] relayer network error: ${e?.message ?? e}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   if (!resp.ok) {
     throw new Error(`[csca-bootstrap] relayer ${resp.status}: ${text}`);
   }

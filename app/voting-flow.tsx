@@ -12,12 +12,14 @@ import {
   getDefaultProposalId,
   withRetry,
   formatRpcError,
-} from '@/constants/rarime-config';
+} from '@/constants/rarimo/config';
 import { useNetwork } from '@/contexts/NetworkContext';
 import { assertOnChainConstants } from '@/utils/register-via-noir';
+import { registerHeavyBundledCircuits, BUNDLED_CIRCUIT_NAMES } from '@/utils/register-bundled-circuits';
 import { getOrCreatePrivateKey } from '@/utils/identity';
 import { findCachedProposal } from '@/utils/proposal-cache';
 import { isPassportVotingTarget } from '@/utils/voteResults';
+import { documentOfContract } from '@/utils/vote-eligibility';
 import { useTranslation } from 'react-i18next';
 import type { PassportData } from '@/modules/e-document';
 
@@ -37,6 +39,7 @@ import Step11 from '@/components/voting-modal/Step11';
 import Step12Success from '@/components/voting-modal/Step12Success';
 import Step12Error from '@/components/voting-modal/Step12Error';
 import ManualMRZInput from '@/components/voting-modal/ManualMRZInput';
+import Step5Can from '@/components/voting-modal/Step5Can';
 import { createModalStyles } from '@/components/voting-modal/styles';
 import { useModalVideoPlayers } from '@/hooks/useModalVideoPlayers';
 import { markVoteJustCast } from '@/utils/post-vote-refresh';
@@ -57,6 +60,12 @@ export default function VotingFlowScreen() {
   const [verificationError, setVerificationError] = useState<unknown>(null);
   const [voteSubmissionResult, setVoteSubmissionResult] = useState<'success' | 'error' | null>(null);
   const [mrzData, setMRZData] = useState<{ documentNumber: string; birthDate: string; expiryDate: string } | null>(null);
+  const [canData, setCanData] = useState<{ can: string } | null>(null);
+  // Which credential Step 5 collects. 'can' (default) shows the 6-digit CAN
+  // form — fastest path on French CNIes, which authenticate over PACE. 'mrz'
+  // falls back to the camera MRZ scan (BAC) for documents without a printed
+  // CAN, and is reachable from the CAN screen's "scan the MRZ instead" link.
+  const [step5Mode, setStep5Mode] = useState<'can' | 'mrz'>('can');
   const [nfcData, setNFCData] = useState<PassportData | null>(null);
   // Flips true ONLY after `handleNFCSuccess`'s async block has resolved the
   // per-passport BJJ key and synced it into the legacy SecureStore slot.
@@ -98,7 +107,7 @@ export default function VotingFlowScreen() {
   const progressOpacity3 = useRef(new Animated.Value(0.25)).current;
 
   const { players, handleStepChange, pauseAll } = useModalVideoPlayers();
-  const { player1, player2, player3, player4, player5, playerIntro } = players;
+  const { playerIntro } = players;
 
   // If the user switches network from Settings while the voting-flow screen
   // is still mounted (rare — would require backing out to Settings and back),
@@ -163,22 +172,14 @@ export default function VotingFlowScreen() {
         const { Rarime: RarimeClass, FreedomTool: FT } =
           await import('@rarimo/rarime-rn-sdk');
 
-        // The voting flow is now TD1 (French ID card) only. The TD1 light
-        // + query_identity circuits are published on Rarimo's GCS bucket
-        // and the SDK fetches them from there on first use — no local
-        // bundle registration needed.
-        //
-        // The TD3 (passport) circuit JSONs are still in assets/circuits/
-        // and are still used by the diagnostic / QA screens that exercise
-        // passport flows out-of-band, but the production voting path
-        // doesn't register them.
-        //
-        // Heavy register circuit — used by the Mainnet registerViaNoir
-        // path (utils/register-via-noir.ts). 3 MB of Noir bytecode bundled
-        // in-app so registration works offline. Same circuit name for both
-        // TD1 and TD3 (the circuit doesn't care about MRZ format).
-        RarimeClass.registerBundledCircuit('registerIdentity_1_256_3_5_576_248_NA', require('@/assets/circuits/registerIdentity_1_256_3_5_576_248_NA.json'));
-        console.log('[FreedomTool] Heavy register circuit bundled; TD1 light + query come from CDN.');
+        // Heavy register circuits — one per document type, bundled in-app
+        // (assets/circuits/) because Mainnet (Gnosis) has no light
+        // registrator: every document registers through
+        // Registration2.registerViaNoir. The names double as the on-chain
+        // zkType, so they come from one map (utils/heavy-circuits.ts). The
+        // passport vote circuit is bundled too; the ID-card vote circuit
+        // and the trusted setup are downloaded by the SDK.
+        await registerHeavyBundledCircuits(BUNDLED_CIRCUIT_NAMES);
 
         const storedKey = await getOrCreatePrivateKey();
         setPrivateKey(storedKey);
@@ -242,6 +243,8 @@ export default function VotingFlowScreen() {
       setVoteSubmissionResult(null);
       setVoteTxId(null);
       setMRZData(null);
+      setCanData(null);
+      setStep5Mode('can');
       setNFCData(null);
       // Critical: clear the manual-input modal flag too. If the user backed
       // out of the flow while the modal was open, this would otherwise stay
@@ -313,7 +316,16 @@ export default function VotingFlowScreen() {
   }, [currentStep, slideAnim, containerWidth, handleStepChange, progressOpacity1, progressOpacity2, progressOpacity3]);
 
   const handleMRZScanned = useCallback((data: { documentNumber: string; birthDate: string; expiryDate: string }) => {
+    // Clear any CAN from a previous attempt — Step 6 prefers CAN when both
+    // are set, and a stale one would silently override the fresh MRZ.
+    setCanData(null);
     setMRZData(data);
+    handleNext();
+  }, [handleNext]);
+
+  const handleCanEntered = useCallback((data: { can: string }) => {
+    setMRZData(null);
+    setCanData(data);
     handleNext();
   }, [handleNext]);
 
@@ -399,9 +411,12 @@ export default function VotingFlowScreen() {
     handleNext();
   }, [handleNext]);
 
-  const handleGoBackToMRZScan = useCallback(() => {
-    console.log('[flow] step → 5 (back-to-mrz)');
+  const handleGoBackToCanInput = useCallback(() => {
+    console.log('[flow] step → 5 (back-to-can)');
     setCurrentStep(5);
+    // Drop both credentials — whichever one Step 5 collected failed to open
+    // the chip, so the user re-enters from scratch.
+    setCanData(null);
     setMRZData(null);
     Animated.timing(slideAnim, {
       toValue: -4 * containerWidth,
@@ -526,7 +541,8 @@ export default function VotingFlowScreen() {
   // of a definitive green success. A reverted tx never reaches here (→ error).
   const [voteConfirmed, setVoteConfirmed] = useState(true);
   const handleStep11Success = useCallback((txHash: string, confirmed: boolean) => {
-    setVoteTxId(txHash);
+    // Empty when the vote was found on chain after a lost relayer answer.
+    setVoteTxId(txHash || null);
     setVoteConfirmed(confirmed);
     setVoteSubmissionResult('success');
     // Tell the home tab a vote landed so it knows to do an extra delayed
@@ -571,7 +587,7 @@ export default function VotingFlowScreen() {
         // on steps 1–3, full-width pill on steps 4+) doesn't sit flush against
         // the bottom of the screen. Needed on both platforms:
         //   • iOS: home-indicator strip on Face-ID devices.
-        //   • Android: targetSdkVersion 35 forces edge-to-edge regardless of
+        //   • Android: targetSdkVersion ≥ 35 forces edge-to-edge regardless of
         //     `edgeToEdgeEnabled: false`, so the 3-button nav bar and gesture
         //     pill now overlay app content instead of carving out space.
         //     insets.bottom is the height the system reserves (≈48dp on
@@ -664,34 +680,46 @@ export default function VotingFlowScreen() {
                 <View key={key} style={{ width: containerWidth }} />
               );
               return [
-                show(0) ? <Step1 key="s1" player={player1} containerWidth={containerWidth} slideAreaHeight={slideAreaHeight} isPassportFlow={isPassportFlow} /> : spacer('s1'),
-                show(1) ? <Step2 key="s2" player={player2} containerWidth={containerWidth} slideAreaHeight={slideAreaHeight} isPassportFlow={isPassportFlow} /> : spacer('s2'),
-                show(2) ? <Step3 key="s3" player={player3} containerWidth={containerWidth} slideAreaHeight={slideAreaHeight} /> : spacer('s3'),
-                show(3) ? <Step4 key="s4" player={player1} introPlayer={playerIntro} containerWidth={containerWidth} onStartAnalysis={handleNext} isPassportFlow={isPassportFlow} /> : spacer('s4'),
+                show(0) ? <Step1 key="s1" containerWidth={containerWidth} slideAreaHeight={slideAreaHeight} /> : spacer('s1'),
+                show(1) ? <Step2 key="s2" containerWidth={containerWidth} slideAreaHeight={slideAreaHeight} isPassportFlow={isPassportFlow} /> : spacer('s2'),
+                show(2) ? <Step3 key="s3" containerWidth={containerWidth} slideAreaHeight={slideAreaHeight} /> : spacer('s3'),
+                show(3) ? <Step4 key="s4" introPlayer={playerIntro} containerWidth={containerWidth} onStartAnalysis={handleNext} isPassportFlow={isPassportFlow} /> : spacer('s4'),
                 show(4) ? (
-                  <Step5
-                    key="s5"
-                    containerWidth={containerWidth}
-                    // Kill the camera while the manual-entry modal is open so
-                    // the preview doesn't sit on top of the keyboard.
-                    isActive={currentStep === 5 && !isManualInputVisible}
-                    onMRZScanned={handleMRZScanned}
-                    onManualFill={handleManualFill}
-                    isPassportFlow={isPassportFlow}
-                    // Gate MRZ-extracted nationality against the proposal's
-                    // citizenship whitelist (empty / undefined → open to
-                    // all countries).
-                    allowedCitizenships={proposalInfo?.criteria.citizenshipWhitelist}
-                  />
+                  step5Mode === 'can' ? (
+                    <Step5Can
+                      key="s5"
+                      containerWidth={containerWidth}
+                      slideAreaHeight={slideAreaHeight}
+                      isActive={currentStep === 5}
+                      onCanEntered={handleCanEntered}
+                      onUseMrzInstead={() => setStep5Mode('mrz')}
+                      isPassportFlow={isPassportFlow}
+                    />
+                  ) : (
+                    <Step5
+                      key="s5"
+                      containerWidth={containerWidth}
+                      // Kill the camera while the manual-entry modal is open so
+                      // the preview doesn't sit on top of the keyboard.
+                      isActive={currentStep === 5 && !isManualInputVisible}
+                      onMRZScanned={handleMRZScanned}
+                      onManualFill={handleManualFill}
+                      isPassportFlow={isPassportFlow}
+                      // Gate MRZ-extracted nationality against the proposal's
+                      // citizenship whitelist (empty / undefined → open to
+                      // all countries).
+                      allowedCitizenships={proposalInfo?.criteria.citizenshipWhitelist}
+                    />
+                  )
                 ) : spacer('s5'),
                 show(5) ? (
                   <Step6
                     key="s6"
                     containerWidth={containerWidth}
-                    player={player4}
                     mrzData={mrzData}
+                    canData={canData}
                     onNFCSuccess={handleNFCSuccess}
-                    onGoBack={handleGoBackToMRZScan}
+                    onGoBack={handleGoBackToCanInput}
                     isPassportFlow={isPassportFlow}
                   />
                 ) : spacer('s6'),
@@ -699,7 +727,6 @@ export default function VotingFlowScreen() {
                   <Step7
                     key="s7"
                     containerWidth={containerWidth}
-                    player={player5}
                     isActive={currentStep === 7}
                     nfcData={nfcData}
                     onSuccess={handleVerificationSuccess}
@@ -709,6 +736,7 @@ export default function VotingFlowScreen() {
                     passport={passportRef.current ?? undefined}
                     freedomTool={freedomToolRef.current ?? undefined}
                     network={network}
+                    expectedDocument={documentOfContract(network, proposalInfo?.sendVoteContractAddress)}
                   />
                 ) : spacer('s7'),
                 show(7) ? (
@@ -734,7 +762,6 @@ export default function VotingFlowScreen() {
                   <Step10
                     key="s10"
                     containerWidth={containerWidth}
-                    player={player3}
                     selectedVote={selectedVote}
                     proposalInfo={proposalInfo ?? undefined}
                     onCancel={handleStep9Cancel}
