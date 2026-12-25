@@ -5,12 +5,39 @@ import { ConfigContext, ExpoConfig } from '@expo/config';
 // into process.env automatically before this file runs, so no dotenv setup
 // is needed here.
 
+// The app version. A version bump changes this line (see docs/versioning.md).
+const APP_VERSION = '1.1.0';
+
+// Android versionCode, derived from APP_VERSION so it never has to be kept in
+// step by hand: major * 1_000_000 + minor * 10_000 + patch * 100 + build.
+// 1.1.0 → 1010000. Google Play refuses an upload whose versionCode is not
+// higher than the last one it received, so a second upload of the SAME
+// version sets ANDROID_BUILD_NUMBER (1–99) — the Play workflow's
+// `build_number` input does that. Minor and patch must stay below 100.
+function androidVersionCode(version: string, buildNumber: string | undefined): number {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  if (!match) {
+    throw new Error(`app.config.ts: version "${version}" is not MAJOR.MINOR.PATCH`);
+  }
+  const [major, minor, patch] = match.slice(1).map(Number);
+  const build = buildNumber === undefined || buildNumber === '' ? 0 : Number(buildNumber);
+  if (!Number.isInteger(build) || build < 0 || build > 99) {
+    throw new Error(
+      `app.config.ts: ANDROID_BUILD_NUMBER "${buildNumber}" must be an integer from 0 to 99`
+    );
+  }
+  if (minor > 99 || patch > 99) {
+    throw new Error(`app.config.ts: minor and patch of "${version}" must stay below 100`);
+  }
+  return major * 1_000_000 + minor * 10_000 + patch * 100 + build;
+}
+
 export default ({ config }: ConfigContext): ExpoConfig => {
   return {
     ...config,
     name: process.env.APP_NAME as string,
     slug: process.env.APP_SLUG as string,
-    version: '1.1.0',
+    version: APP_VERSION,
     orientation: 'portrait',
     icon: './assets/images/app-icon.png',
     scheme: process.env.APP_SCHEME,
@@ -45,6 +72,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     },
     android: {
       package: process.env.ANDROID_PACKAGE,
+      versionCode: androidVersionCode(APP_VERSION, process.env.ANDROID_BUILD_NUMBER),
       adaptiveIcon: {
         foregroundImage: './assets/images/app-icon-android.png',
         backgroundColor: '#ffffff',
