@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# Audit every native .so in a built APK for 16 KB page-size alignment.
+# Audit every native .so in a built APK or App Bundle (.aab) for 16 KB
+# page-size alignment.
 # Required for Android 15+ devices with 16 KB pages (Pixel 8+ developer
 # option, GrapheneOS). Misaligned libs crash at System.loadLibrary().
 #
 # Usage:
-#   ./scripts/ci/check-16k-alignment.sh [path/to/app.apk]
+#   ./scripts/ci/check-16k-alignment.sh [path/to/app.apk | path/to/app.aab]
 #
 # Default APK: dist/referendum-citoyen-v<version>-local.apk
 # Exit code: 0 if all libs aligned (or only in the documented allowlist of
@@ -59,13 +60,18 @@ is_allowlisted() {
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-unzip -q "$APK" 'lib/arm64-v8a/*' -d "$TMP"
+# An APK keeps its native libs under lib/, an App Bundle (.aab) under base/lib/.
+case "$APK" in
+  *.aab) LIB_PREFIX="base/lib/arm64-v8a" ;;
+  *)     LIB_PREFIX="lib/arm64-v8a" ;;
+esac
+unzip -q "$APK" "$LIB_PREFIX/*" -d "$TMP"
 
 unexpected_misaligned=()
 allowlisted_misaligned=()
 aligned_count=0
 
-for so in "$TMP"/lib/arm64-v8a/*.so; do
+for so in "$TMP/$LIB_PREFIX"/*.so; do
   rel="lib/arm64-v8a/$(basename "$so")"
   # Each LOAD segment's Align column must be ≥ 0x4000 (16384) for the kernel
   # to map it on a 16 KB-paged system.

@@ -1,0 +1,287 @@
+name: Android Play (signed AAB)
+
+# Builds a release-signed Android App Bundle (.aab) from an existing `v*` tag
+# and, when asked, uploads it to a Google Play testing track.
+#
+# Manual only (Actions ▸ "Android Play (signed AAB)" ▸ Run workflow). The tag
+# push itself keeps producing the direct-download APK through
+# android-release.yml; this workflow is the separate Play path, so a Play
+# problem can never block the APK release and the other way round.
+#
+# Inputs:
+#   tag           existing tag to build, must be on master (e.g. v1.1.0)
+#   build_number  0–99, added to the versionCode. Google Play refuses a
+#                 versionCode it has already received, so raise this by one
+#                 to upload the SAME version again. See docs/versioning.md.
+#   upload        false = only build; the .aab is kept as a workflow artifact
+#                 (download it for the first, manual upload in Play Console).
+#                 true  = also upload it to `track`.
+#   track         internal | alpha (closed testing) | beta (open testing)
+#   status        draft = the release waits in Play Console for a manual
+#                 "send for review / roll out". Required while the app itself
+#                 is still a draft in Play Console. completed = rolled out to
+#                 the track at once.
+#
+# Signing: the same four ANDROID_KEYSTORE_* / ANDROID_KEY_* secrets as
+# android-release.yml. With Play App Signing that keystore is the *upload*
+# key; Google re-signs what users install.
+#
+# One-time setup for `upload: true`:
+#   1. Google Cloud: create a project, enable "Google Play Android Developer
+#      API", create a service account, download a JSON key.
+#   2. Play Console ▸ Users and permissions: invite the service account's
+#      e-mail, grant it release rights on testing tracks for this app.
+#   3. GitHub ▸ Settings ▸ Secrets and variables ▸ Actions: add the whole
+#      JSON as PLAY_SERVICE_ACCOUNT_JSON.
+#   4. Upload the very first .aab by hand in Play Console (build it here with
+#      `upload: false`). The Play API cannot receive a package it has never
+#      seen.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build (e.g. v1.1.0). Must be on master.'
+        required: true
+        type: string
+      build_number:
+        description: 'Build number 0–99, added to the versionCode. Raise it to upload the same version again.'
+        required: true
+        default: '0'
+        type: string
+      upload:
+        description: 'Upload the bundle to Google Play (needs PLAY_SERVICE_ACCOUNT_JSON)'
+        required: true
+        default: false
+        type: boolean
+      track:
+        description: 'Play track (used when upload is on)'
+        required: true
+        default: internal
+        type: choice
+        options: [internal, alpha, beta]
+      status:
+        description: 'Release status (used when upload is on)'
+        required: true
+        default: draft
+        type: choice
+        options: [draft, completed]
+
+concurrency:
+  group: android-play-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    name: Build signed AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      TAG: ${{ inputs.tag }}
+      # Read by app.config.ts at prebuild time and added to the versionCode.
+      ANDROID_BUILD_NUMBER: ${{ inputs.build_number }}
+
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -qE '^v[0-9]'; then
+            echo "::error::Tag '$TAG' does not match v[0-9]* — refusing to build."
+            exit 1
+          fi
+          if ! printf '%s' "$ANDROID_BUILD_NUMBER" | grep -qE '^[0-9]{1,2}$'; then
+            echo "::error::build_number '$ANDROID_BUILD_NUMBER' must be an integer from 0 to 99."
+            exit 1
+          fi
+
+      - name: Checkout tag
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0   # need history for the merge-base check below
+
+      - name: Verify tag is on master
+        # Same guarantee as android-release.yml: only what was released from
+        # master can reach Play.
+        run: |
+          set -euo pipefail
+          git fetch origin master --depth=200
+          tag_sha=$(git rev-parse "${TAG}^{commit}")
+          if ! git merge-base --is-ancestor "$tag_sha" origin/master; then
+            echo "::error::Tag $TAG ($tag_sha) is not on master."
+            exit 1
+          fi
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: latest
+
+      - name: Free disk space
+        run: bash scripts/ci/free-disk-space.sh
+
+      - name: Setup Gradle (build cache + dep cache)
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Build withNfc plugin
+        run: |
+          cd plugins/withNfc.plugin
+          npm install --no-audit --no-fund --ignore-scripts
+          npx tsc
+
+      - name: Resolve package, version and versionCode
+        id: app
+        # Read from the resolved Expo config, so what is reported (and sent to
+        # Play) is exactly what the prebuild below bakes into the bundle.
+        env:
+          EXPO_NO_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          npx expo config --json > "$RUNNER_TEMP/expo-config.json"
+          package=$(node -p "require('$RUNNER_TEMP/expo-config.json').android.package")
+          version=$(node -p "require('$RUNNER_TEMP/expo-config.json').version")
+          code=$(node -p "require('$RUNNER_TEMP/expo-config.json').android.versionCode")
+          if [ "$package" = "undefined" ] || [ "$code" = "undefined" ]; then
+            echo "::error::Could not read android.package / android.versionCode from the Expo config."
+            exit 1
+          fi
+          if [ "v$version" != "$TAG" ]; then
+            echo "::warning::Tag $TAG does not match the app version $version baked into this build."
+          fi
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "### $package $version (versionCode $code)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Expo prebuild (android)
+        env:
+          EXPO_NO_TELEMETRY: '1'
+          EXPO_NO_CAPABILITY_SYNC: '1'
+        run: npx expo prebuild --platform android --clean --no-install
+
+      - name: Inject release signing config
+        run: node scripts/ci/inject-android-signing.mjs
+
+      - name: Bump Gradle JVM heap for D8 dex-merge
+        run: node scripts/ci/inject-android-gradle-tuning.mjs
+
+      - name: Check the versionCode reached build.gradle
+        run: |
+          set -euo pipefail
+          grep -nE "versionCode\s+${{ steps.app.outputs.code }}\b" android/app/build.gradle
+
+      - name: Decode keystore from secret
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "::error::Secret ANDROID_KEYSTORE_BASE64 is not set. See android-release.yml for one-time setup."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/keystore"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/keystore/release.keystore"
+
+      - name: Grant gradlew execute perms
+        run: chmod +x android/gradlew
+
+      - name: Build release bundle (arm64-v8a only)
+        working-directory: android
+        env:
+          REFCIT_RELEASE_STORE_FILE: ${{ runner.temp }}/keystore/release.keystore
+          REFCIT_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          REFCIT_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          REFCIT_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        # Same flags as the APK build in android-release.yml (single ABI, no
+        # release-lint pass — see the comments there), with bundleRelease in
+        # place of assembleRelease.
+        run: ./gradlew bundleRelease -PreactNativeArchitectures=arm64-v8a -x lintVitalRelease --no-daemon --stacktrace
+
+      - name: Locate AAB
+        id: aab
+        run: |
+          set -euo pipefail
+          aab=$(find android/app/build/outputs/bundle/release -name "*.aab" | head -n 1)
+          test -n "$aab"
+          name="referendum-libre-${TAG}-${{ steps.app.outputs.code }}.aab"
+          cp "$aab" "$RUNNER_TEMP/$name"
+          echo "path=$RUNNER_TEMP/$name" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          ls -la "$RUNNER_TEMP/$name"
+
+      - name: Check 16 KB page-size alignment
+        run: bash scripts/ci/check-16k-alignment.sh "${{ steps.aab.outputs.path }}"
+
+      - name: Verify bundle signature
+        # An App Bundle is JAR-signed (apksigner does not read .aab). Fails if
+        # the bundle is unsigned; the certificate printed is the upload key
+        # Play Console must know.
+        run: |
+          set -euo pipefail
+          jarsigner -verify "${{ steps.aab.outputs.path }}" | tee "$RUNNER_TEMP/jarsigner-verify.txt"
+          grep -q '^jar verified' "$RUNNER_TEMP/jarsigner-verify.txt"
+          keytool -printcert -jarfile "${{ steps.aab.outputs.path }}" | grep -E 'Owner|SHA256' \
+            | tee -a "$RUNNER_TEMP/jarsigner-verify.txt"
+
+      - name: Compute SHA-256
+        id: checksum
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          sha256sum "${{ steps.aab.outputs.name }}" > "${{ steps.aab.outputs.name }}.sha256"
+          cat "${{ steps.aab.outputs.name }}.sha256"
+          echo "path=$RUNNER_TEMP/${{ steps.aab.outputs.name }}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.aab.outputs.name }}
+          path: |
+            ${{ steps.aab.outputs.path }}
+            ${{ steps.checksum.outputs.path }}
+            ${{ runner.temp }}/jarsigner-verify.txt
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Check Play credentials
+        if: ${{ inputs.upload }}
+        env:
+          PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PLAY_JSON:-}" ]; then
+            echo "::error::Secret PLAY_SERVICE_ACCOUNT_JSON is not set. See the workflow header for one-time setup."
+            exit 1
+          fi
+
+      - name: Upload to Google Play
+        if: ${{ inputs.upload }}
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: ${{ steps.app.outputs.package }}
+          releaseFiles: ${{ steps.aab.outputs.path }}
+          releaseName: ${{ steps.app.outputs.version }} (${{ steps.app.outputs.code }})
+          track: ${{ inputs.track }}
+          status: ${{ inputs.status }}
